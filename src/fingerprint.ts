@@ -77,6 +77,36 @@ export function assertSafePointerPath(workspaceRoot: string, rawPath: string): s
     }
   }
 
+  // For not-yet-existing files (e.g., new file targets in proposed_patch), verify the nearest
+  // existing ancestor directory does not escape workspaceRoot via a directory symlink/junction.
+  if (fs.existsSync(resolvedRoot)) {
+    try {
+      const realRoot = fs.realpathSync(resolvedRoot);
+      let ancestor = path.dirname(resolvedTarget);
+      while (ancestor.length >= resolvedRoot.length && !fs.existsSync(ancestor)) {
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) break;
+        ancestor = parent;
+      }
+      if (fs.existsSync(ancestor)) {
+        const realAncestor = fs.realpathSync(ancestor);
+        const ancestorRel = path.relative(realRoot, realAncestor);
+        if (ancestorRel.startsWith('..') || path.isAbsolute(ancestorRel)) {
+          throw new SecurityPolicyError(
+            `Pointer rejected: parent directory of "${rawPath}" resolves to symlink target "${realAncestor}" outside workspace_root "${workspaceRoot}".`
+          );
+        }
+      }
+    } catch (err) {
+      if (err instanceof SecurityPolicyError) {
+        throw err;
+      }
+      throw new SecurityPolicyError(
+        `Pointer rejected: failed to physically resolve ancestor directory for "${rawPath}" (${(err as Error).message}).`
+      );
+    }
+  }
+
   return resolvedTarget;
 }
 
@@ -155,7 +185,7 @@ function parseDiffGitHeaderPaths(rest: string): string[] {
   return trimmed.split(/\s+/);
 }
 
-function normalizeRelPointerPath(rawPath: string): string {
+export function normalizeRelPointerPath(rawPath: string): string {
   return rawPath
     .trim()
     .replace(/\\/g, '/')
@@ -194,6 +224,9 @@ interface GitPatchFileBlock {
   paths: string[];
   hunks: number;
   changedLines: number;
+  oldIsDevNull: boolean;
+  newIsDevNull: boolean;
+  hasSymlinkMode: boolean;
 }
 
 /**
@@ -226,7 +259,14 @@ function parseGitPatchBlocks(gitPatch: string): {
       inHunk = false;
       oldRemaining = 0;
       newRemaining = 0;
-      const block: GitPatchFileBlock = { paths: [], hunks: 0, changedLines: 0 };
+      const block: GitPatchFileBlock = {
+        paths: [],
+        hunks: 0,
+        changedLines: 0,
+        oldIsDevNull: false,
+        newIsDevNull: false,
+        hasSymlinkMode: false,
+      };
       blocks.push(block);
       current = block;
       for (const part of parseDiffGitHeaderPaths(line.slice('diff --git '.length).trim())) {
@@ -255,6 +295,15 @@ function parseGitPatchBlocks(gitPatch: string): {
       continue;
     }
 
+    if (
+      current !== null &&
+      (/^(?:new|old|deleted) file mode 120000\b/.test(line) ||
+        /^index [0-9a-f]+\.\.[0-9a-f]+ 120000\b/.test(line))
+    ) {
+      current.hasSymlinkMode = true;
+      continue;
+    }
+
     if (line.startsWith('@@')) {
       const match = /^@@+ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if (!match) {
@@ -264,7 +313,14 @@ function parseGitPatchBlocks(gitPatch: string): {
       }
       hasDiffHeader = true;
       if (current === null) {
-        current = { paths: [], hunks: 0, changedLines: 0 };
+        current = {
+          paths: [],
+          hunks: 0,
+          changedLines: 0,
+          oldIsDevNull: false,
+          newIsDevNull: false,
+          hasSymlinkMode: false,
+        };
         blocks.push(current);
       }
       oldRemaining = match[2] === undefined ? 1 : Number(match[2]);
@@ -278,13 +334,25 @@ function parseGitPatchBlocks(gitPatch: string): {
       hasDiffHeader = true;
       // A fresh `--- ` after a completed file block starts a new block (diff without `diff --git`)
       if (current === null || (line.startsWith('--- ') && current.hunks > 0)) {
-        current = { paths: [], hunks: 0, changedLines: 0 };
+        current = {
+          paths: [],
+          hunks: 0,
+          changedLines: 0,
+          oldIsDevNull: false,
+          newIsDevNull: false,
+          hasSymlinkMode: false,
+        };
         blocks.push(current);
       }
       const afterPrefix = line.slice(4).trim();
       const rawTarget = afterPrefix.startsWith('"')
         ? (afterPrefix.match(/^"((?:[^"\\]|\\.)*)"/)?.[0] ?? afterPrefix.split('\t')[0].trim())
         : afterPrefix.split('\t')[0].trim();
+      const unquoted = unquoteGitPath(rawTarget).replace(/\\/g, '/').trim();
+      if (unquoted === '/dev/null' || unquoted === 'dev/null') {
+        if (line.startsWith('--- ')) current.oldIsDevNull = true;
+        if (line.startsWith('+++ ')) current.newIsDevNull = true;
+      }
       const safe = assertSafePatchRelPath(rawTarget);
       if (safe) {
         current.paths.push(safe);
@@ -386,6 +454,84 @@ export function assertSafeGitPatch(
     sha256: computeFullFileSha256(buf),
     byteLength: buf.byteLength,
     touchedPaths: Array.from(touched),
+  };
+}
+
+/**
+ * Validates a worker-submitted `proposed_patch` for `write_mode: 'proposal'` contracts (ADR-0007):
+ *  - Reuses `assertSafeGitPatch` (non-empty UTF-8, no null bytes, <= 512KB, stateful hunk & content validation)
+ *  - Blocks git symlink file modes (`120000`) to prevent patch-based symlink creation escapes
+ *  - Enforces `assertSafePointerPath(workspaceRoot, p)` on EVERY path in `touchedPaths` (covering
+ *    sensitive file blacklists, workspace escapes, and physical symlink / ancestor-junction guards)
+ *  - Verifies that every modified/deleted existing file (`!oldIsDevNull`) was locked in `declaredPointers`
+ *    so `applyContractPatch` always has an authoritative baseline SHA-256 to check against drift
+ */
+export function assertSafeProposalPatch(
+  workspaceRoot: string,
+  proposedPatch: string,
+  declaredPointers?: Array<{ path: string } | string>
+): {
+  sha256: string;
+  byteLength: number;
+  touchedPaths: string[];
+  createdPaths: string[];
+  deletedPaths: string[];
+  modifiedExistingPaths: string[];
+} {
+  const baseInfo = assertSafeGitPatch(proposedPatch);
+  const { blocks } = parseGitPatchBlocks(proposedPatch);
+
+  for (const block of blocks) {
+    if (block.hasSymlinkMode) {
+      throw new SecurityPolicyError(
+        `Proposed patch rejected: git symlink file mode (120000) is forbidden for [${block.paths.join(', ')}] (ADR-0007).`
+      );
+    }
+  }
+
+  for (const relPath of baseInfo.touchedPaths) {
+    assertSafePointerPath(workspaceRoot, relPath);
+  }
+
+  const createdSet = new Set<string>();
+  const deletedSet = new Set<string>();
+  const modifiedExistingSet = new Set<string>();
+
+  for (const block of blocks) {
+    const uniqueBlockPaths = Array.from(new Set(block.paths));
+    if (block.oldIsDevNull && !block.newIsDevNull) {
+      for (const p of uniqueBlockPaths) createdSet.add(p);
+    } else if (!block.oldIsDevNull && block.newIsDevNull) {
+      for (const p of uniqueBlockPaths) {
+        deletedSet.add(p);
+        modifiedExistingSet.add(p);
+      }
+    } else {
+      for (const p of uniqueBlockPaths) modifiedExistingSet.add(p);
+    }
+  }
+
+  if (declaredPointers && declaredPointers.length > 0) {
+    const declaredNormSet = new Set(
+      declaredPointers.map((ptr) => normalizeRelPointerPath(typeof ptr === 'string' ? ptr : ptr.path))
+    );
+    const undeclaredExisting = Array.from(modifiedExistingSet).filter(
+      (p) => !declaredNormSet.has(normalizeRelPointerPath(p))
+    );
+    if (undeclaredExisting.length > 0) {
+      throw new Error(
+        `UNDECLARED_PATCH_TARGET: proposed_patch modifies existing file(s) [${undeclaredExisting.join(', ')}] that were not locked in contract pointers. Only declared pointer files or newly created files (--- /dev/null) may appear in proposed_patch (ADR-0007).`
+      );
+    }
+  }
+
+  return {
+    sha256: baseInfo.sha256,
+    byteLength: baseInfo.byteLength,
+    touchedPaths: baseInfo.touchedPaths,
+    createdPaths: Array.from(createdSet),
+    deletedPaths: Array.from(deletedSet),
+    modifiedExistingPaths: Array.from(modifiedExistingSet),
   };
 }
 

@@ -45,4 +45,4 @@
 
 ## 3. 代价与边界说明
 
-- **共享工作区并发写边界**：由于变更型任务直接在 `workspace_root` 原地修改文件，若同时派发两张涉及重叠文件的 `implementation` 契约，后认领的契约会在认领期因前一张契约修改了基线而被判为 `POINTER_STALE`。涉及同一批文件的变更型契约应串行派发或配合 Git Worktree 隔离。
+- **共享工作区并发写边界**：在默认 `write_mode: 'direct'` 下，变更型任务直接在 `workspace_root` 原地修改文件；若同时派发两张涉及重叠文件的 `implementation` 契约，后认领的契约会在认领期因前一张契约修改了基线而被判为 `POINTER_STALE`。涉及同一批文件的变更型契约应串行派发、配合 Git Worktree 隔离，或启用 `write_mode: 'proposal'` 零改盘提案模式配合 `apply_contract_patch` 原子落盘（详见 [ADR-0007](0007-scoped-mcp-surface-proposal-patch-and-remediation_zh.md)）。

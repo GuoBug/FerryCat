@@ -17,6 +17,7 @@ const CLI_SUBCOMMANDS = new Set([
   'poll',
   'verify',
   'fulfill',
+  'apply',
   'release',
   'extend',
   'fail',

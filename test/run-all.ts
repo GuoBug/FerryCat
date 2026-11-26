@@ -523,6 +523,7 @@ async function test6_McpStdioHandshakeAndToolDiscovery(): Promise<void> {
     assert.ok(toolsResp, 'Expected response for tools/list');
     const toolNames = toolsResp.result.tools.map((t: any) => t.name).sort();
     assert.deepEqual(toolNames, [
+      'apply_contract_patch',
       'dispatch_contract',
       'extend_ttl',
       'fail_contract',
@@ -532,6 +533,10 @@ async function test6_McpStdioHandshakeAndToolDiscovery(): Promise<void> {
       'release_contract',
       'verify_contract',
     ]);
+    for (const tool of toolsResp.result.tools) {
+      assert.ok(tool.annotations, `Tool "${tool.name}" must expose MCP ToolAnnotations`);
+      assert.strictEqual(tool.annotations.openWorldHint, false, `Tool "${tool.name}" must declare openWorldHint=false`);
+    }
     console.log(`  PASS: MCP Server stdio handshake succeeded; registered tools: ${toolNames.join(', ')}`);
   } finally {
     cleanup();
@@ -4243,6 +4248,782 @@ async function test22_InitWizard(): Promise<void> {
   }
 }
 
+async function test23_Adr0007_RoleScopingOverlapProposalAndRemediation(): Promise<void> {
+  console.log(
+    '\n[Test 23] ADR-0007: MCP ToolAnnotations & FERRYCAT_ROLE Scoping, Overlap Detection, Proposal Mode & Remediation Envelopes'
+  );
+  const distIndex = path.resolve(__dirname, '../dist/index.js');
+  const cliPath = path.resolve(__dirname, '../dist/cli.js');
+  const binPath = path.resolve(__dirname, '../bin/ferrycat.js');
+  const { dir, dbPath, cleanup } = createTempWorkspace('adr0007');
+
+  const queryMcpServer = (
+    extraArgs: string[],
+    customEnv: Record<string, string>,
+    extraRequests: Array<Record<string, unknown>> = []
+  ): Promise<any[]> =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--experimental-sqlite', distIndex, ...extraArgs], {
+        env: { ...process.env, AGENT_NAME: 'antigravity', FERRYCAT_DB_PATH: dbPath, ...customEnv },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const expectedCount = 2 + extraRequests.length;
+      const collected: any[] = [];
+      let buffer = '';
+      let stderr = '';
+      child.stderr.on('data', (d) => (stderr += String(d)));
+      child.stdout.on('data', (chunk) => {
+        buffer += String(chunk);
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.trim()) {
+            collected.push(JSON.parse(line));
+          }
+        }
+        if (collected.length >= expectedCount) {
+          child.kill();
+          resolve(collected);
+        }
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (collected.length < expectedCount) {
+          reject(new Error(`MCP server closed early (code=${code}): ${stderr}`));
+        }
+      });
+
+      const msgs = [
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'test23-client', version: '1.0.0' },
+          },
+        },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+        ...extraRequests,
+      ];
+      for (const m of msgs) {
+        child.stdin.write(JSON.stringify(m) + '\n');
+      }
+    });
+
+  try {
+    // -------------------------------------------------------------------------
+    // 23A: ToolAnnotations assertions & FERRYCAT_ROLE / --role scoping + Fail-Closed
+    // -------------------------------------------------------------------------
+    const fullMsgs = await queryMcpServer([], { FERRYCAT_ROLE: 'full' });
+    const fullTools: any[] = fullMsgs.find((m) => m.id === 2).result.tools;
+    const byName = new Map(fullTools.map((t) => [t.name, t]));
+    assert.strictEqual(fullTools.length, 9);
+
+    for (const roName of ['inspect_mesh_state', 'verify_contract']) {
+      const ann = byName.get(roName)?.annotations;
+      assert.deepStrictEqual(
+        {
+          readOnlyHint: ann?.readOnlyHint,
+          destructiveHint: ann?.destructiveHint,
+          idempotentHint: ann?.idempotentHint,
+          openWorldHint: ann?.openWorldHint,
+        },
+        { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        `${roName} must have readOnly/idempotent ToolAnnotations`
+      );
+    }
+    for (const mutNonDestructive of [
+      'dispatch_contract',
+      'poll_next_task',
+      'fulfill_contract',
+      'release_contract',
+      'extend_ttl',
+    ]) {
+      const ann = byName.get(mutNonDestructive)?.annotations;
+      assert.strictEqual(ann?.readOnlyHint, false);
+      assert.strictEqual(ann?.destructiveHint, false);
+      assert.strictEqual(ann?.openWorldHint, false);
+    }
+    for (const destructiveName of ['fail_contract', 'apply_contract_patch']) {
+      const ann = byName.get(destructiveName)?.annotations;
+      assert.strictEqual(ann?.readOnlyHint, false);
+      assert.strictEqual(ann?.destructiveHint, true);
+      assert.strictEqual(ann?.openWorldHint, false);
+    }
+
+    // Verify synced fulfill_contract description documents Track A & Track B (direct + proposal)
+    const fulfillDesc = String(byName.get('fulfill_contract')?.description ?? '');
+    assert.ok(fulfillDesc.includes('Track A') && fulfillDesc.includes('write_mode="direct"') && fulfillDesc.includes('write_mode="proposal"'));
+
+    // Role = requester (4 tools) & calling hidden worker tool fails closed
+    const reqMsgs = await queryMcpServer(
+      [],
+      { FERRYCAT_ROLE: 'requester' },
+      [
+        {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'poll_next_task', arguments: { agent_id: 'antigravity' } },
+        },
+        {
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'verify_contract', arguments: { contract_id: 'fc_missing_contract' } },
+        },
+      ]
+    );
+    const reqToolNames = reqMsgs.find((m) => m.id === 2).result.tools.map((t: any) => t.name).sort();
+    assert.deepStrictEqual(reqToolNames, [
+      'apply_contract_patch',
+      'dispatch_contract',
+      'inspect_mesh_state',
+      'verify_contract',
+    ]);
+    const hiddenCallResp = reqMsgs.find((m) => m.id === 3);
+    assert.ok(
+      hiddenCallResp.error || hiddenCallResp.result?.isError,
+      'Hidden tool poll_next_task must not be callable under FERRYCAT_ROLE=requester'
+    );
+    // Top-level MCP tool error includes structured remediation envelope
+    const missingVerifyResp = reqMsgs.find((m) => m.id === 4);
+    assert.strictEqual(missingVerifyResp.result?.isError, true);
+    const missingVerifyBody = JSON.parse(missingVerifyResp.result.content[0].text);
+    assert.strictEqual(missingVerifyBody.ok, false);
+    assert.strictEqual(missingVerifyBody.remediation?.action, 'DO_NOT_RETRY');
+    assert.strictEqual(missingVerifyBody.remediation?.retryable, false);
+
+    // Role = worker (6 tools)
+    const workerMsgs = await queryMcpServer([], { FERRYCAT_ROLE: 'worker' });
+    const workerToolNames = workerMsgs.find((m) => m.id === 2).result.tools.map((t: any) => t.name).sort();
+    assert.deepStrictEqual(workerToolNames, [
+      'extend_ttl',
+      'fail_contract',
+      'fulfill_contract',
+      'poll_next_task',
+      'release_contract',
+      'verify_contract',
+    ]);
+
+    // CLI --role overrides FERRYCAT_ROLE env
+    const overrideMsgs = await queryMcpServer(['--role=requester'], { FERRYCAT_ROLE: 'worker' });
+    const overrideNames = overrideMsgs.find((m) => m.id === 2).result.tools.map((t: any) => t.name).sort();
+    assert.deepStrictEqual(overrideNames, reqToolNames);
+
+    // Invalid FERRYCAT_ROLE and bare --role fail closed with exit !== 0 and 0 bytes on stdout
+    for (const badCase of [
+      { args: [] as string[], env: { FERRYCAT_ROLE: 'superadmin' } },
+      { args: ['--role', 'bogus'], env: {} },
+      { args: ['--role'], env: {} },
+    ]) {
+      const badExit = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+        execFile(
+          process.execPath,
+          ['--experimental-sqlite', distIndex, ...badCase.args],
+          { env: { ...process.env, FERRYCAT_DB_PATH: dbPath, ...badCase.env } },
+          (err, stdout, stderr) => resolve({ code: err ? ((err as any).code ?? 1) : 0, stdout, stderr })
+        );
+      });
+      assert.notStrictEqual(badExit.code, 0, 'Invalid MCP role must exit non-zero');
+      assert.strictEqual(badExit.stdout, '', 'Invalid MCP role must emit 0 bytes to stdout');
+      assert.match(badExit.stderr, /Invalid (--role|FERRYCAT_ROLE)/);
+    }
+    console.log(
+      '  PASS [23A - ToolAnnotations & Role Scoping]: 9/4/6 tools verified across full/requester/worker; invalid roles failed closed with clean stdout.'
+    );
+
+    // -------------------------------------------------------------------------
+    // 23B: Active Pointer Overlap Warning & SQLite Legacy NULL write_mode Migration
+    // -------------------------------------------------------------------------
+    const sharedFile = path.join(dir, 'shared.ts');
+    const otherFile = path.join(dir, 'other.ts');
+    fs.writeFileSync(sharedFile, 'export const shared = 1;\n', 'utf8');
+    fs.writeFileSync(otherFile, 'export const other = 2;\n', 'utf8');
+
+    const engine = new FerryCatEngine({
+      dbPath,
+      defaultAgentName: 'antigravity',
+      fingerprintRetryDelayMs: 5,
+    });
+
+    // Reject write_mode on read-only tasks
+    assert.throws(
+      () =>
+        engine.dispatchContract({
+          target_agent: 'workbuddy',
+          task_type: 'code_review',
+          write_mode: 'proposal',
+          title: 'Invalid write_mode on code_review',
+          context_summary: 'Must fail semantic check',
+          workspace_root: dir,
+          pointers: [{ path: 'shared.ts' }],
+        }),
+      /write_mode .* is only supported for mutation task types/i
+    );
+
+    const tBase = 1_750_000_000_000;
+    const cOverlap1 = engine.dispatchContract(
+      {
+        target_agent: 'workbuddy',
+        task_type: 'implementation',
+        title: 'First mutation on shared.ts',
+        context_summary: 'Edits shared.ts in direct mode',
+        workspace_root: dir,
+        pointers: [{ path: 'shared.ts' }],
+        queue_ttl_sec: 600,
+      },
+      tBase
+    );
+    assert.strictEqual(cOverlap1.write_mode, 'direct');
+    assert.strictEqual(cOverlap1.overlapping_contracts, undefined);
+
+    // Dispatch second overlapping contract using "./shared.ts" + "other.ts"
+    const cOverlap2 = engine.dispatchContract(
+      {
+        target_agent: 'cursor',
+        task_type: 'test_generation',
+        title: 'Second mutation touching ./shared.ts',
+        context_summary: 'Concurrent mutation test',
+        workspace_root: dir,
+        pointers: [{ path: './shared.ts' }, { path: 'other.ts' }],
+        queue_ttl_sec: 600,
+      },
+      tBase + 1000
+    );
+    assert.ok(cOverlap2.overlapping_contracts && cOverlap2.overlapping_contracts.length === 1);
+    assert.deepStrictEqual(cOverlap2.overlapping_contracts[0], {
+      contract_id: cOverlap1.contract_id,
+      status: 'SUBMITTED',
+      target_agent: 'workbuddy',
+      task_type: 'implementation',
+      write_mode: 'direct',
+      overlapping_paths: ['shared.ts'],
+    });
+    assert.ok(
+      cOverlap2.warning?.includes('ACTIVE_POINTER_OVERLAP') &&
+        cOverlap2.warning.includes('write_mode="proposal"'),
+      `Expected ACTIVE_POINTER_OVERLAP warning recommending write_mode="proposal", got: ${cOverlap2.warning}`
+    );
+
+    // Disjoint file pointer in same workspace has no overlap
+    const disjointFile = path.join(dir, 'disjoint.ts');
+    fs.writeFileSync(disjointFile, 'export const disjoint = true;\n', 'utf8');
+    const cDisjoint = engine.dispatchContract(
+      {
+        target_agent: 'workbuddy',
+        task_type: 'implementation',
+        title: 'Disjoint pointer test',
+        context_summary: 'Touches disjoint.ts only',
+        workspace_root: dir,
+        pointers: [{ path: 'disjoint.ts' }],
+      },
+      tBase + 2000
+    );
+    assert.strictEqual(cDisjoint.overlapping_contracts, undefined);
+
+    // Logically expired contracts (tBase + 700s > queue_ttl_sec 600s) must NOT trigger overlap warnings
+    const cAfterExpiry = engine.dispatchContract(
+      {
+        target_agent: 'workbuddy',
+        task_type: 'implementation',
+        write_mode: 'proposal',
+        title: 'Post-expiry dispatch on shared.ts',
+        context_summary: 'Prior contracts logically expired',
+        workspace_root: dir,
+        pointers: [{ path: 'shared.ts' }],
+      },
+      tBase + 2500 * 1000
+    );
+    assert.strictEqual(cAfterExpiry.overlapping_contracts, undefined);
+
+    // Legacy NULL write_mode row compatibility
+    engine.close();
+    const { DatabaseSync } = await import('node:sqlite');
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.prepare(`UPDATE contracts SET write_mode = NULL WHERE id = ?`).run(cAfterExpiry.contract_id);
+    rawDb.close();
+
+    const engineReloaded = new FerryCatEngine({
+      dbPath,
+      defaultAgentName: 'antigravity',
+      fingerprintRetryDelayMs: 5,
+    });
+    const inspectedNullMode = engineReloaded.inspectMeshState({ contract_id: cAfterExpiry.contract_id }).contracts[0];
+    assert.strictEqual(inspectedNullMode.write_mode, 'direct', 'Legacy NULL write_mode must resolve to "direct"');
+    const polledNullMode = await engineReloaded.pollNextTask({ agent_id: 'workbuddy' }, tBase + 2501 * 1000);
+    assert.strictEqual(polledNullMode.contract?.contract_id, cAfterExpiry.contract_id);
+    assert.strictEqual(polledNullMode.contract?.write_mode, 'direct');
+    engineReloaded.failContract(
+      {
+        contract_id: cAfterExpiry.contract_id,
+        agent_id: 'workbuddy',
+        claim_token: polledNullMode.contract?.claim_token,
+        reason: 'cleanup legacy row test',
+      },
+      tBase + 2502 * 1000
+    );
+    console.log(
+      '  PASS [23B - Active Pointer Overlap & Legacy Migration]: Overlap detected across normalized paths, expired rows ignored, NULL write_mode resolved to "direct".'
+    );
+
+    // -------------------------------------------------------------------------
+    // 23C: write_mode="proposal" Full Lifecycle + Security + CLI apply
+    // -------------------------------------------------------------------------
+    const propDir = path.join(dir, 'proposal-ws');
+    fs.mkdirSync(propDir, { recursive: true });
+    const calcPath = path.join(propDir, 'calc.ts');
+    const calcTestPath = path.join(propDir, 'calc.test.ts');
+    const baselineCalc = [
+      'export function add(a: number, b: number): number {',
+      '  return a + b;',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(calcPath, baselineCalc, 'utf8');
+    const baselineCalcSha = crypto.createHash('sha256').update(Buffer.from(baselineCalc, 'utf8')).digest('hex');
+
+    const propDispatched = engineReloaded.dispatchContract({
+      target_agent: 'workbuddy',
+      task_type: 'implementation',
+      write_mode: 'proposal',
+      title: 'Add multiply() via zero-write proposal',
+      context_summary: 'Deliver unified diff without touching disk',
+      workspace_root: propDir,
+      pointers: [{ path: 'calc.ts' }],
+    });
+    assert.strictEqual(propDispatched.write_mode, 'proposal');
+
+    const propPolled = await engineReloaded.pollNextTask({ agent_id: 'workbuddy' });
+    assert.strictEqual(propPolled.has_task, true);
+    assert.strictEqual(propPolled.contract?.contract_id, propDispatched.contract_id);
+    assert.strictEqual(propPolled.contract?.write_mode, 'proposal');
+    const propToken = propPolled.contract!.claim_token!;
+
+    // 1) Worker illegally mutates calc.ts on disk during proposal contract -> blocked by Strike 1 RETRY_NEEDED!
+    fs.writeFileSync(calcPath, baselineCalc + '// worker dirty edit\n', 'utf8');
+    const preflightDirty = engineReloaded.verifyContract({
+      contract_id: propDispatched.contract_id,
+      agent_id: 'workbuddy',
+    });
+    assert.strictEqual(preflightDirty.valid, false);
+    assert.strictEqual(preflightDirty.fulfillable, false);
+    assert.strictEqual(preflightDirty.remediation?.action, 'RESTORE_POINTERS_AND_VERIFY');
+    assert.strictEqual(preflightDirty.remediation?.retryable, true);
+
+    const validProposalPatch = [
+      'diff --git a/calc.ts b/calc.ts',
+      '--- a/calc.ts',
+      '+++ b/calc.ts',
+      '@@ -1,3 +1,7 @@',
+      ' export function add(a: number, b: number): number {',
+      '   return a + b;',
+      ' }',
+      '+',
+      '+export function multiply(a: number, b: number): number {',
+      '+  return a * b;',
+      '+}',
+      'diff --git a/calc.test.ts b/calc.test.ts',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/calc.test.ts',
+      '@@ -0,0 +1,2 @@',
+      '+import { multiply } from "./calc.js";',
+      '+if (multiply(3, 4) !== 12) throw new Error("broken");',
+      '',
+    ].join('\n');
+
+    const dirtyProposalFulfill = engineReloaded.fulfillContract({
+      contract_id: propDispatched.contract_id,
+      agent_id: 'workbuddy',
+      claim_token: propToken,
+      result_summary: 'Submitted patch while disk was dirty',
+      proposed_patch: validProposalPatch,
+    });
+    assert.strictEqual(dirtyProposalFulfill.ok, false);
+    assert.strictEqual(dirtyProposalFulfill.status, 'RETRY_NEEDED');
+    assert.strictEqual(dirtyProposalFulfill.toctou_strike, 1);
+    assert.strictEqual(dirtyProposalFulfill.remediation?.action, 'RESTORE_POINTERS_AND_VERIFY');
+    assert.strictEqual(dirtyProposalFulfill.remediation?.retryable, true);
+
+    // Restore disk to pristine baseline
+    fs.writeFileSync(calcPath, baselineCalc, 'utf8');
+    const preflightRestored = engineReloaded.verifyContract({
+      contract_id: propDispatched.contract_id,
+      agent_id: 'workbuddy',
+    });
+    assert.strictEqual(preflightRestored.valid, true);
+    assert.strictEqual(preflightRestored.fulfillable, true);
+
+    // 2) Missing proposed_patch -> RETRY_NEEDED with FIX_PATCH_AND_RESUBMIT
+    const missingPatchFulfill = engineReloaded.fulfillContract({
+      contract_id: propDispatched.contract_id,
+      agent_id: 'workbuddy',
+      claim_token: propToken,
+      result_summary: 'Forgot proposed_patch',
+    });
+    assert.strictEqual(missingPatchFulfill.ok, false);
+    assert.strictEqual(missingPatchFulfill.status, 'RETRY_NEEDED');
+    assert.strictEqual(missingPatchFulfill.retry_count, 1);
+    assert.strictEqual(missingPatchFulfill.remediation?.action, 'FIX_PATCH_AND_RESUBMIT');
+    assert.strictEqual(missingPatchFulfill.remediation?.retryable, true);
+
+    // 3) Malicious path traversal / sensitive .env / symlink 120000 / undeclared file in proposed_patch
+    const { assertSafeProposalPatch } = await import('../src/fingerprint.js');
+    for (const maliciousPatch of [
+      '--- a/../../outside.ts\n+++ b/../../outside.ts\n@@ -1 +1 @@\n+evil\n',
+      'diff --git a/.env b/.env\nnew file mode 100644\n--- /dev/null\n+++ b/.env\n@@ -0,0 +1 @@\n+SECRET=1\n',
+      'diff --git a/link.ts b/link.ts\nnew file mode 120000\n--- /dev/null\n+++ b/link.ts\n@@ -0,0 +1 @@\n+/etc/passwd\n',
+      'diff --git a/undeclared.ts b/undeclared.ts\n--- a/undeclared.ts\n+++ b/undeclared.ts\n@@ -1 +1 @@\n-old\n+new\n',
+    ]) {
+      assert.throws(() => assertSafeProposalPatch(propDir, maliciousPatch, ['calc.ts']));
+    }
+
+    const escapingFulfill = engineReloaded.fulfillContract({
+      contract_id: propDispatched.contract_id,
+      agent_id: 'workbuddy',
+      claim_token: propToken,
+      result_summary: 'Malicious escaping patch',
+      proposed_patch: '--- a/../../outside.ts\n+++ b/../../outside.ts\n@@ -1 +1 @@\n+evil\n',
+    });
+    assert.strictEqual(escapingFulfill.ok, false);
+    assert.strictEqual(escapingFulfill.status, 'RETRY_NEEDED');
+    assert.strictEqual(escapingFulfill.retry_count, 2);
+    assert.strictEqual(escapingFulfill.remediation?.action, 'FIX_PATCH_AND_RESUBMIT');
+    assert.strictEqual(escapingFulfill.remediation?.retryable, true);
+
+    // 4) Valid proposed_patch succeeds -> COMPLETED while workspace disk stays 100% untouched!
+    const okProposalFulfill = engineReloaded.fulfillContract({
+      contract_id: propDispatched.contract_id,
+      agent_id: 'workbuddy',
+      claim_token: propToken,
+      result_summary: 'Delivered multiply() and calc.test.ts as unified diff proposal',
+      proposed_patch: validProposalPatch,
+    });
+    assert.strictEqual(okProposalFulfill.ok, true);
+    assert.strictEqual(okProposalFulfill.status, 'COMPLETED');
+    assert.strictEqual(okProposalFulfill.no_op, undefined);
+    assert.strictEqual(okProposalFulfill.proposed_patch_sha256?.length, 64);
+    assert.strictEqual(fs.readFileSync(calcPath, 'utf8'), baselineCalc, 'Disk calc.ts must remain untouched until apply');
+    assert.strictEqual(fs.existsSync(calcTestPath), false, 'calc.test.ts must not exist until apply');
+
+    const inspectedCompact = engineReloaded.inspectMeshState({ contract_id: propDispatched.contract_id }).contracts[0];
+    assert.strictEqual(inspectedCompact.write_mode, 'proposal');
+    assert.strictEqual(inspectedCompact.proposed_patch, undefined, 'proposed_patch omitted when include_patch is false');
+    assert.strictEqual(inspectedCompact.proposal_applied_at, null);
+    const inspectedFull = engineReloaded.inspectMeshState({
+      contract_id: propDispatched.contract_id,
+      include_patch: true,
+    }).contracts[0];
+    assert.strictEqual(inspectedFull.proposed_patch, validProposalPatch);
+    engineReloaded.close();
+
+    // 5) CLI `apply --dry-run` followed by `bin/ferrycat.js apply`
+    const runCliCmd = (bin: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> =>
+      new Promise((resolve) => {
+        const execArgs = bin === cliPath ? ['--experimental-sqlite', bin, ...args] : [bin, ...args];
+        execFile(
+          process.execPath,
+          execArgs,
+          { env: { ...process.env, FERRYCAT_DB_PATH: dbPath, NODE_NO_WARNINGS: '1' } },
+          (err, stdout, stderr) => resolve({ code: err ? ((err as any).code ?? 1) : 0, stdout, stderr })
+        );
+      });
+
+    const dryApplyCli = await runCliCmd(cliPath, [
+      'apply',
+      '--id',
+      propDispatched.contract_id,
+      '--dry-run',
+    ]);
+    assert.strictEqual(dryApplyCli.code, 0, dryApplyCli.stderr);
+    const dryApplyJson = JSON.parse(dryApplyCli.stdout);
+    assert.strictEqual(dryApplyJson.ok, true);
+    assert.strictEqual(dryApplyJson.status, 'DRY_RUN_OK');
+    assert.strictEqual(dryApplyJson.dry_run, true);
+    assert.deepStrictEqual(dryApplyJson.touched_files, ['calc.ts', 'calc.test.ts']);
+    assert.strictEqual(fs.readFileSync(calcPath, 'utf8'), baselineCalc, 'Dry-run must not mutate calc.ts');
+    assert.strictEqual(fs.existsSync(calcTestPath), false, 'Dry-run must not create calc.test.ts');
+
+    const liveApplyBin = await runCliCmd(binPath, [
+      'apply',
+      '--id',
+      propDispatched.contract_id,
+      '--agent',
+      'antigravity',
+    ]);
+    assert.strictEqual(liveApplyBin.code, 0, liveApplyBin.stderr);
+    const liveApplyJson = JSON.parse(liveApplyBin.stdout);
+    assert.strictEqual(liveApplyJson.ok, true, liveApplyBin.stdout);
+    assert.strictEqual(liveApplyJson.status, 'APPLIED');
+    assert.strictEqual(typeof liveApplyJson.proposal_applied_at, 'number');
+
+    const appliedCalcContent = fs.readFileSync(calcPath, 'utf8');
+    assert.ok(appliedCalcContent.includes('export function multiply'), 'calc.ts must contain applied multiply()');
+    assert.ok(fs.existsSync(calcTestPath), 'calc.test.ts must be created by git apply');
+    const postCalcSha = crypto.createHash('sha256').update(fs.readFileSync(calcPath)).digest('hex');
+    const postTestSha = crypto.createHash('sha256').update(fs.readFileSync(calcTestPath)).digest('hex');
+
+    const enginePost = new FerryCatEngine({ dbPath, defaultAgentName: 'antigravity', fingerprintRetryDelayMs: 5 });
+    const postRow = enginePost.inspectMeshState({ contract_id: propDispatched.contract_id }).contracts[0] as any;
+    assert.strictEqual(postRow.pointers[0].sha256, baselineCalcSha, 'pointers must retain pre-apply baseline SHA-256');
+    assert.strictEqual(postRow.verified_sha256['calc.ts'], postCalcSha, 'verified_sha256 must record post-apply calc.ts SHA-256');
+    assert.strictEqual(postRow.verified_sha256['calc.test.ts'], postTestSha, 'verified_sha256 must record post-apply calc.test.ts SHA-256');
+
+    const postVerify = enginePost.verifyContract({ contract_id: propDispatched.contract_id });
+    assert.strictEqual(postVerify.valid, true);
+    assert.strictEqual(postVerify.fulfillable, false);
+    assert.strictEqual(postVerify.remediation?.action, 'DO_NOT_RETRY');
+
+    // Duplicate apply must be deterministically rejected as ALREADY_APPLIED
+    const dupApply = enginePost.applyContractPatch({ contract_id: propDispatched.contract_id });
+    assert.strictEqual(dupApply.ok, false);
+    assert.strictEqual(dupApply.status, 'ALREADY_APPLIED');
+    assert.strictEqual(dupApply.remediation?.action, 'DO_NOT_RETRY');
+    assert.strictEqual(dupApply.remediation?.retryable, false);
+    console.log(
+      '  PASS [23C - Proposal Full Lifecycle]: Dirty disk blocked -> missing/malicious diffs rejected -> dry_run clean -> atomic git apply updated hashes -> duplicate apply blocked.'
+    );
+
+    // -------------------------------------------------------------------------
+    // 23D: Mid-Flight Requester Edit Triggers PROPOSAL_CONFLICT (Zero Fuzzy Merge)
+    // -------------------------------------------------------------------------
+    const conflictFile = path.join(propDir, 'multi-section.ts');
+    const multiLines = [
+      '// Section A: header',
+      'export const alpha = 1;',
+      '',
+      '// Section B: spacer 1',
+      '// Section B: spacer 2',
+      '// Section B: spacer 3',
+      '// Section B: spacer 4',
+      '// Section B: spacer 5',
+      '',
+      '// Section C: footer',
+      'export const omega = 9;',
+      '',
+    ].join('\n');
+    fs.writeFileSync(conflictFile, multiLines, 'utf8');
+    const origMultiSha = crypto.createHash('sha256').update(Buffer.from(multiLines, 'utf8')).digest('hex');
+
+    const cConflict = enginePost.dispatchContract({
+      target_agent: 'workbuddy',
+      task_type: 'implementation',
+      write_mode: 'proposal',
+      title: 'Proposal conflict test on multi-section.ts',
+      context_summary: 'Update omega at bottom of file',
+      workspace_root: propDir,
+      pointers: [{ path: 'multi-section.ts' }],
+    });
+    const pConflict = await enginePost.pollNextTask({ agent_id: 'workbuddy' });
+    const footerPatch = [
+      'diff --git a/multi-section.ts b/multi-section.ts',
+      '--- a/multi-section.ts',
+      '+++ b/multi-section.ts',
+      '@@ -9,3 +9,3 @@',
+      ' ',
+      ' // Section C: footer',
+      '-export const omega = 9;',
+      '+export const omega = 99;',
+      '',
+    ].join('\n');
+    const fConflict = enginePost.fulfillContract({
+      contract_id: cConflict.contract_id,
+      agent_id: 'workbuddy',
+      claim_token: pConflict.contract?.claim_token,
+      result_summary: 'Updated omega to 99',
+      proposed_patch: footerPatch,
+    });
+    assert.strictEqual(fConflict.status, 'COMPLETED');
+
+    // Requester edits Section A at the top of multi-section.ts (even though git apply hunk context at line 9 still matches,
+    // FerryCat's cryptographic baseline lock MUST refuse with PROPOSAL_CONFLICT and perform ZERO writes!)
+    const requesterEdited = multiLines.replace('export const alpha = 1;', 'export const alpha = 2;');
+    fs.writeFileSync(conflictFile, requesterEdited, 'utf8');
+    const editedMultiSha = crypto.createHash('sha256').update(Buffer.from(requesterEdited, 'utf8')).digest('hex');
+
+    const conflictApply = enginePost.applyContractPatch({ contract_id: cConflict.contract_id });
+    assert.strictEqual(conflictApply.ok, false);
+    assert.strictEqual(conflictApply.status, 'PROPOSAL_CONFLICT');
+    assert.strictEqual(conflictApply.drifted_files?.length, 1);
+    assert.strictEqual(conflictApply.drifted_files?.[0].path, 'multi-section.ts');
+    assert.strictEqual(conflictApply.drifted_files?.[0].baseline_sha256, origMultiSha);
+    assert.strictEqual(conflictApply.drifted_files?.[0].current_sha256, editedMultiSha);
+    assert.strictEqual(conflictApply.remediation?.action, 'RESOLVE_PROPOSAL_CONFLICT');
+    assert.strictEqual(conflictApply.remediation?.retryable, false);
+    assert.strictEqual(
+      fs.readFileSync(conflictFile, 'utf8'),
+      requesterEdited,
+      'PROPOSAL_CONFLICT must leave workspace file completely untouched'
+    );
+    console.log(
+      '  PASS [23D - Cryptographic Baseline Lock]: Mid-flight edit caught as PROPOSAL_CONFLICT (even on non-overlapping hunk lines) with zero disk writes.'
+    );
+
+    // -------------------------------------------------------------------------
+    // 23E: Exhaustive Remediation Envelope Matrix
+    // -------------------------------------------------------------------------
+    // 1. pollNextTask POINTER_STALE
+    const remFile = path.join(propDir, 'rem.ts');
+    fs.writeFileSync(remFile, 'export const r = 1;\n', 'utf8');
+    const cStalePoll = enginePost.dispatchContract({
+      target_agent: 'rem-worker',
+      task_type: 'code_review',
+      title: 'Stale poll remediation check',
+      context_summary: 'Check remediation on stale poll',
+      workspace_root: propDir,
+      pointers: [{ path: 'rem.ts' }],
+    });
+    fs.writeFileSync(remFile, 'export const r = 2;\n', 'utf8');
+    const stalePollRes = await enginePost.pollNextTask({ agent_id: 'rem-worker' });
+    assert.strictEqual(stalePollRes.status, 'POINTER_STALE');
+    assert.strictEqual(stalePollRes.stale_error?.contract_id, cStalePoll.contract_id);
+    assert.strictEqual(stalePollRes.remediation?.action, 'REDISPATCH_WITH_FRESH_BASELINE');
+    assert.strictEqual(stalePollRes.remediation?.retryable, false);
+
+    // 2. fulfillContract Strike 2 POINTER_STALE -> INSPECT_SALVAGED_RESULT
+    const cStrike2 = enginePost.dispatchContract({
+      target_agent: 'rem-worker',
+      task_type: 'code_review',
+      title: 'Strike 2 salvage remediation check',
+      context_summary: 'Check INSPECT_SALVAGED_RESULT',
+      workspace_root: propDir,
+      pointers: [{ path: 'rem.ts' }],
+    });
+    const pStrike2 = await enginePost.pollNextTask({ agent_id: 'rem-worker' });
+    fs.writeFileSync(remFile, 'export const r = 3;\n', 'utf8');
+    const s1Rem = enginePost.fulfillContract({
+      contract_id: cStrike2.contract_id,
+      agent_id: 'rem-worker',
+      claim_token: pStrike2.contract?.claim_token,
+      result_summary: 'Strike 1',
+    });
+    assert.strictEqual(s1Rem.remediation?.action, 'RESTORE_POINTERS_AND_VERIFY');
+    assert.strictEqual(s1Rem.remediation?.retryable, true);
+
+    const s2Rem = enginePost.fulfillContract({
+      contract_id: cStrike2.contract_id,
+      agent_id: 'rem-worker',
+      claim_token: pStrike2.contract?.claim_token,
+      result_summary: 'Strike 2 salvaged',
+    });
+    assert.strictEqual(s2Rem.status, 'POINTER_STALE');
+    assert.strictEqual(s2Rem.remediation?.action, 'INSPECT_SALVAGED_RESULT');
+    assert.strictEqual(s2Rem.remediation?.retryable, false);
+
+    // 3. Schema retry (FIX_SCHEMA_AND_RESUBMIT) & terminal VALIDATION_FAILED (DO_NOT_RETRY)
+    const cSchemaRem = enginePost.dispatchContract({
+      target_agent: 'rem-worker',
+      task_type: 'code_review',
+      title: 'Schema remediation check',
+      context_summary: 'Check FIX_SCHEMA_AND_RESUBMIT and DO_NOT_RETRY',
+      workspace_root: propDir,
+      pointers: [{ path: 'rem.ts' }],
+      contract_schema: { type: 'object', required: ['approved'], properties: { approved: { type: 'boolean' } } },
+    });
+    const pSchemaRem = await enginePost.pollNextTask({ agent_id: 'rem-worker' });
+    const schAttempt1 = enginePost.fulfillContract({
+      contract_id: cSchemaRem.contract_id,
+      agent_id: 'rem-worker',
+      claim_token: pSchemaRem.contract?.claim_token,
+      result_summary: 'bad schema 1',
+      structured_output: { approved: 'nope' as unknown as boolean },
+    });
+    assert.strictEqual(schAttempt1.remediation?.action, 'FIX_SCHEMA_AND_RESUBMIT');
+    assert.strictEqual(schAttempt1.remediation?.retryable, true);
+    enginePost.fulfillContract({
+      contract_id: cSchemaRem.contract_id,
+      agent_id: 'rem-worker',
+      claim_token: pSchemaRem.contract?.claim_token,
+      result_summary: 'bad schema 2',
+      structured_output: {},
+    });
+    const schAttempt3 = enginePost.fulfillContract({
+      contract_id: cSchemaRem.contract_id,
+      agent_id: 'rem-worker',
+      claim_token: pSchemaRem.contract?.claim_token,
+      result_summary: 'bad schema 3',
+      structured_output: {},
+    });
+    assert.strictEqual(schAttempt3.status, 'VALIDATION_FAILED');
+    assert.strictEqual(schAttempt3.remediation?.action, 'DO_NOT_RETRY');
+    assert.strictEqual(schAttempt3.remediation?.retryable, false);
+
+    // 4. extendTtl cap (RENEW_OR_RELEASE), releaseContract cap (DO_NOT_RETRY), and TIMED_OUT (REDISPATCH_WITH_FRESH_BASELINE)
+    const tRem = 1_800_000_000_000;
+    const cQuotaRem = enginePost.dispatchContract(
+      {
+        target_agent: 'rem-worker',
+        task_type: 'code_review',
+        title: 'Quota remediation check',
+        context_summary: 'Check extend & release caps',
+        workspace_root: propDir,
+        pointers: [{ path: 'rem.ts' }],
+        queue_ttl_sec: 3600,
+        exec_ttl_sec: 100,
+      },
+      tRem
+    );
+    let pQuota = await enginePost.pollNextTask({ agent_id: 'rem-worker' }, tRem + 1000);
+    let qNow = tRem + 2000;
+    for (let i = 0; i < 3; i++) {
+      enginePost.releaseContract(
+        { contract_id: cQuotaRem.contract_id, agent_id: 'rem-worker', claim_token: pQuota.contract?.claim_token },
+        qNow
+      );
+      qNow += 1000;
+      pQuota = await enginePost.pollNextTask({ agent_id: 'rem-worker' }, qNow);
+      qNow += 1000;
+    }
+    const relExhausted = enginePost.releaseContract(
+      { contract_id: cQuotaRem.contract_id, agent_id: 'rem-worker', claim_token: pQuota.contract?.claim_token },
+      qNow
+    );
+    assert.strictEqual(relExhausted.ok, false);
+    assert.strictEqual(relExhausted.remediation?.action, 'DO_NOT_RETRY');
+    assert.strictEqual(relExhausted.remediation?.retryable, false);
+
+    for (let i = 0; i < 5; i++) {
+      qNow += 1000;
+      enginePost.extendTtl(
+        { contract_id: cQuotaRem.contract_id, agent_id: 'rem-worker', claim_token: pQuota.contract?.claim_token },
+        qNow
+      );
+    }
+    const extExhausted = enginePost.extendTtl(
+      { contract_id: cQuotaRem.contract_id, agent_id: 'rem-worker', claim_token: pQuota.contract?.claim_token },
+      qNow + 1000
+    );
+    assert.strictEqual(extExhausted.ok, false);
+    assert.strictEqual(extExhausted.status, 'CLAIMED');
+    assert.strictEqual(extExhausted.remediation?.action, 'RENEW_OR_RELEASE');
+    assert.strictEqual(extExhausted.remediation?.retryable, false);
+
+    const timedOutFulfill = enginePost.fulfillContract(
+      {
+        contract_id: cQuotaRem.contract_id,
+        agent_id: 'rem-worker',
+        claim_token: pQuota.contract?.claim_token,
+        result_summary: 'Late submission',
+      },
+      qNow + 200_000
+    );
+    assert.strictEqual(timedOutFulfill.status, 'TIMED_OUT');
+    assert.strictEqual(timedOutFulfill.remediation?.action, 'REDISPATCH_WITH_FRESH_BASELINE');
+    assert.strictEqual(timedOutFulfill.remediation?.retryable, false);
+
+    enginePost.close();
+    console.log(
+      '  PASS [23E - Remediation Matrix]: Verified action + retryable across POINTER_STALE, RETRY_NEEDED, VALIDATION_FAILED, RENEW_OR_RELEASE, TIMED_OUT, and DO_NOT_RETRY.'
+    );
+  } finally {
+    cleanup();
+  }
+}
+
 async function main(): Promise<void> {
   console.log('==============================================================');
   console.log(' FerryCat Offline Verification Suite (Node ' + process.version + ')');
@@ -4270,9 +5051,10 @@ async function main(): Promise<void> {
   await test20_DaemonJournalAndCrashSelfHealing();
   await test21_ExecDeliveryContract();
   await test22_InitWizard();
+  await test23_Adr0007_RoleScopingOverlapProposalAndRemediation();
 
   console.log('\n==============================================================');
-  console.log(' ALL 22 TEST SUITES PASSED GREEN');
+  console.log(' ALL 23 TEST SUITES PASSED GREEN');
   console.log('==============================================================');
 }
 

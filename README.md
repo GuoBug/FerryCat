@@ -338,18 +338,26 @@ npx ferrycat daemon --agent workbuddy --once
 
 ---
 
-## Exposed MCP Tools
+## Exposed MCP Tools & Role-Scoped Governance (ADR-0007)
 
-| Tool Name | Role | Transactional Behavior |
+All MCP tools declare native `ToolAnnotations` (`openWorldHint: false` across the board; `readOnlyHint: true` & `idempotentHint: true` on read-only tools; `destructiveHint: true` on `fail_contract` and `apply_contract_patch`) to minimize IDE approval friction. You can also trim the exposed toolset per host via `FERRYCAT_ROLE=full|requester|worker` (or `ferrycat --role <role>`) to save context tokens and prevent role confusion:
+
+| Tool Name | Scoped Roles | Transactional Behavior |
 | :--- | :--- | :--- |
-| **`dispatch_contract`** | Requester | Enforces path blacklist $\to$ computes full-file SHA-256 & line bounds (plus optional unified `git_patch` / `--patch-file` validation covering pointers, FC-202) $\to$ inserts `SUBMITTED`. |
-| **`poll_next_task`** | Worker | Sweeps expired TTLs (read-before-write) $\to$ claims via `changes === 1` (`CLAIMED`) $\to$ verifies disk SHA-256 with async 150ms retry (FC-203) or falls back to `SELF_CONTAINED` patch mode with `workspace_warning` (otherwise marks `POINTER_STALE`). |
-| **`fulfill_contract`** | Worker | Re-verifies SHA-256 (TOCTOU guard) $\to$ validates Ajv JSON Schema ($\le 2$ retries via `RETRY_NEEDED`, 3rd marks `VALIDATION_FAILED`) $\to$ marks `COMPLETED`. |
-| **`release_contract`** | Worker (holder) | Hands a `CLAIMED` contract back to the queue tail as `SUBMITTED`. `retry_count` is preserved (contract-level circuit breaker); `extend_count` is reset. Max 3 releases; refused once past the absolute lifetime deadline. |
-| **`extend_ttl`** | Worker (holder) | Heartbeat: restarts the execution window (`claimed_at = now`), max 5 renewals and bounded total lifetime. |
-| **`fail_contract`** | Worker (holder) | Marks a `CLAIMED` contract terminal `FAILED` with a mandatory `reason`. |
-| **`verify_contract`** | Worker / Any (Read-Only) | Pre-flight check: validates on-disk pointer files against the baseline SHA-256 without mutating contract state (ADR-0004). |
-| **`inspect_mesh_state`** | Any (Read-Only) | Pure read-only query of contract states, outputs, `patch_sha256` / `patch_bytes` (opt-in `include_patch: true`), and dynamic `is_logically_expired` flags. |
+| **`dispatch_contract`** | `full`, `requester` | Enforces path blacklist $\to$ computes full-file SHA-256 & line bounds, checks active pointer overlaps (`overlapping_contracts`), supports `write_mode: 'direct' \| 'proposal'` $\to$ inserts `SUBMITTED`. |
+| **`poll_next_task`** | `full`, `worker` | Sweeps expired TTLs (read-before-write) $\to$ claims via `changes === 1` (`CLAIMED`, echoing `write_mode`) $\to$ verifies disk SHA-256 with async 150ms retry (FC-203) or falls back to `SELF_CONTAINED` patch mode (otherwise marks `POINTER_STALE`). |
+| **`fulfill_contract`** | `full`, `worker` | Dual-Track TOCTOU guard: Track A (read-only) & Track B2 (`write_mode: 'proposal'`) enforce 0 disk edits; Track B1 (`write_mode: 'direct'`) snapshots post-mutation SHA-256s $\to$ validates Ajv JSON Schema & `proposed_patch` $\to$ marks `COMPLETED`. |
+| **`apply_contract_patch`** | `full`, `requester` | Verifies exact baseline SHA-256 lock (`PROPOSAL_CONFLICT` on any mid-flight drift, zero fuzzy merging) $\to$ runs `git apply --check` (`dry_run` supported) $\to$ applies `proposed_patch` via `git apply` and records post-apply `verified_sha256` + `proposal_applied_at`. |
+| **`release_contract`** | `full`, `worker` | Hands a `CLAIMED` contract back to the queue tail as `SUBMITTED`. `retry_count` is preserved (contract-level circuit breaker); `extend_count` and `toctou_strike` are reset. Max 3 releases; refused past the lifetime ceiling. |
+| **`extend_ttl`** | `full`, `worker` | Heartbeat: restarts the execution window (`claimed_at = now`), max 5 renewals and bounded total lifetime. |
+| **`fail_contract`** | `full`, `worker` | Marks a `CLAIMED` contract terminal `FAILED` with a mandatory `reason` (`destructiveHint: true`). |
+| **`verify_contract`** | `full`, `requester`, `worker` | Read-only pre-flight & post-completion check (`readOnlyHint: true`): validates on-disk files against the baseline SHA-256 or committed `verified_sha256` without mutating state. |
+| **`inspect_mesh_state`** | `full`, `requester` | Pure read-only query (`readOnlyHint: true`) of contract states, outputs, `patch_sha256` / `proposed_patch_sha256` (opt-in `include_patch: true`), and dynamic `is_logically_expired` flags. |
+
+> **Note on `write_mode: 'proposal'` Boundaries & Structured `remediation` (ADR-0007)**:
+> - **When to use `proposal` vs. `direct`**: `write_mode` defaults to `'direct'` (in-place worker edits per ADR-0006). Opt into `write_mode: 'proposal'` (`ferrycat-cli dispatch --write-mode proposal` $\to$ `fulfill --proposed-patch-file` $\to$ `ferrycat-cli apply --id <ID> [--dry-run]`) when multiple IDE agents share the same `workspace_root` concurrently.
+> - **Trade-offs & Limits**: `apply_contract_patch` requires `git` on `PATH` to execute `git apply`, bounds `proposed_patch` to `512KB` UTF-8 unified text diffs (no binary patches or `120000` symlink modes), and enforces a strict full-file SHA-256 baseline lock rather than 3-way fuzzy merging.
+> - **Structured Self-Healing**: Non-`COMPLETED` responses include `remediation: { action, retryable, hint }` so agents and scripts can branch deterministically without parsing prose messages.
 
 > 💡 **Architecture Decision Records & Engineering Verification**:
 > - [ADR-0001: Cross-Host SQLite WAL Bus & Human-Scheduled Poll Model](docs/adr/0001-cross-host-sqlite-wal-and-poll-model.md) (Why `node:sqlite` WAL + `poll_next_task` instead of 60s Blocking Hold or single-connection MCP Tasks)
@@ -358,6 +366,7 @@ npx ferrycat daemon --agent workbuddy --once
 > - [ADR-0004: Separation of Review and Mutation (SRM), TOCTOU Soft-Failure Buffering & Immutable Baseline Protocol](docs/adr/0004-review-mutation-separation-and-toctou-buffer.md) (How to prevent review abortion from concurrent or well-intended reviewer edits; live mesh case: contract `fc_1793098036393_aea8bb9b`)
 > - [ADR-0005: Controlled Daemon, Atomic CAS Micro-Leases & Safe Execution Boundaries](docs/adr/0005-controlled-daemon-and-process-supervision.md) (Microsecond atomic CAS leases on `daemon_locks` and declarative whitelist handler enforcement)
 > - [ADR-0006: Dual-Track TOCTOU Semantics & Post-Mutation SHA-256 Fulfillment](docs/adr/0006-dual-track-mutation-fulfillment.md) (Why `implementation` / `test_generation` tasks commit post-mutation SHA-256 into `verified_sha256` while preserving pre-mutation baselines in `pointers`; live mesh case: `fc_1793100801409_4eedf544`)
+> - [ADR-0007: Role-Scoped MCP Surface, Overlap Detection, Zero-Write Proposal Mode & Remediation Envelopes](docs/adr/0007-scoped-mcp-surface-proposal-patch-and-remediation.md) (`ToolAnnotations`, `FERRYCAT_ROLE` scoping, active pointer overlap warnings, `write_mode: 'proposal'` + `apply_contract_patch`, and machine-branchable `remediation`)
 > - [FerryCat Requirements Backlog & Roadmap](docs/roadmap.md)
 
 ---

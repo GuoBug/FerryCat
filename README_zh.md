@@ -334,18 +334,26 @@ npx ferrycat daemon --agent workbuddy --once
 
 ---
 
-## 暴露的 8 个 MCP 工具契约
+## 暴露的 MCP 工具契约与角色治理面 (ADR-0007)
 
-| 工具名 | 调用角色 | 职责与事务行为 |
+全部 MCP 工具均声明原生 `ToolAnnotations`（全量显式标注 `openWorldHint: false`；纯只读工具标注 `readOnlyHint: true, idempotentHint: true`；不可逆失败与写盘应用标注 `destructiveHint: true`），减免桌面宿主审批弹窗摩擦。同时支持通过环境变量 `FERRYCAT_ROLE=full|requester|worker`（或启动参数 `--role`）按角色裁剪暴露的工具集合，节省宿主 Context Token 并防止发单宿主误调 `poll_next_task`：
+
+| 工具名 | 暴露角色 | 职责与事务行为 |
 | :--- | :--- | :--- |
-| **`dispatch_contract`** | 发起方 (Requester) | 校验路径黑名单 $\to$ 计算全文件 SHA-256 与首末行快照（以及可选的 `git_patch` / `--patch-file` 统一补丁及指针覆盖校验，FC-202）$\to$ 写入 `SUBMITTED`。 |
-| **`poll_next_task`** | 接收方 (Worker) | 先读后写清理超时工单 $\to$ `changes === 1` 原子抢占为 `CLAIMED` $\to$ 校验文件指纹（含 150ms 异步重试 FC-203；只读任务附带完整覆盖指针的 `git_patch` 时进入 `SELF_CONTAINED` 模式并返回 `workspace_warning`，否则置为 `POINTER_STALE`）。 |
-| **`verify_contract`** | 接收方 / 任意方 (Read-Only) | 只读预检：校验磁盘文件指纹与基线是否一致，不变更任何状态（ADR-0004）。 |
-| **`fulfill_contract`** | 接收方 (Worker) | 二次复核文件指纹（TOCTOU 软失败缓冲：Strike 1 返回 `RETRY_NEEDED`，Strike 2 置为 `POINTER_STALE` 并在 `salvaged_result` 抢救产出）$\to$ 校验 Ajv JSON Schema $\to$ 通过则置为 `COMPLETED`。 |
-| **`release_contract`** | 持单方 (Worker) | 将 `CLAIMED` 工单退回队尾重新置为 `SUBMITTED`。保留 `retry_count`（工单级熔断配额），清零 `extend_count`。最多退回 3 次；超出绝对生命期上限时拒绝。 |
-| **`extend_ttl`** | 持单方 (Worker) | 心跳续期：重置执行窗口（`claimed_at = now`），最多 5 次，总生命周期有上限。 |
-| **`fail_contract`** | 持单方 (Worker) | 携带必填 `reason` 将 `CLAIMED` 工单置为终态 `FAILED`。 |
-| **`inspect_mesh_state`** | 任意方 (Read-Only) | 纯只读查询工单状态、结构化产出、`patch_sha256` / `patch_bytes`（可通过 `include_patch: true` 显式读取补丁正文）与错误原因，动态计算 `is_logically_expired`。 |
+| **`dispatch_contract`** | `full`, `requester` | 校验路径黑名单 $\to$ 计算全文件 SHA-256 与首末行快照、检测同工作区活跃指针交集（`overlapping_contracts`）、支持 `write_mode: 'direct' \| 'proposal'` $\to$ 写入 `SUBMITTED`。 |
+| **`poll_next_task`** | `full`, `worker` | 先读后写清理超时工单 $\to$ `changes === 1` 原子抢占为 `CLAIMED`（透传 `write_mode`）$\to$ 校验文件指纹（含 150ms 异步重试 FC-203 或 `SELF_CONTAINED` 降级，否则置为 `POINTER_STALE`）。 |
+| **`fulfill_contract`** | `full`, `worker` | 双轨 TOCTOU 复核：轨道 A（只读审计）与轨道 B2（`write_mode: 'proposal'`）强制零改盘；轨道 B1（`write_mode: 'direct'`）记录改后 SHA-256 $\to$ 校验 Ajv JSON Schema 与 `proposed_patch` $\to$ 置为 `COMPLETED`。 |
+| **`apply_contract_patch`** | `full`, `requester` | 核验发单基线 SHA-256 防漂移锁（任何中途修改即以 `PROPOSAL_CONFLICT` 拒绝，严禁模糊合并）$\to$ `git apply --check` 预检（支持 `dry_run`）$\to$ `git apply` 原子应用补丁并写入改后 `verified_sha256` 与 `proposal_applied_at`。 |
+| **`release_contract`** | `full`, `worker` | 将 `CLAIMED` 工单退回队尾重新置为 `SUBMITTED`。保留 `retry_count`（工单级熔断配额），清零 `extend_count` 与 `toctou_strike`。最多退回 3 次；超出绝对生命期上限时拒绝。 |
+| **`extend_ttl`** | `full`, `worker` | 心跳续期：重置执行窗口（`claimed_at = now`），最多 5 次，总生命周期有上限。 |
+| **`fail_contract`** | `full`, `worker` | 携带必填 `reason` 将 `CLAIMED` 工单置为终态 `FAILED`（`destructiveHint: true`）。 |
+| **`verify_contract`** | `full`, `requester`, `worker` | 只读预检与完结复核（`readOnlyHint: true`）：按轨道核验磁盘文件指纹与初始基线或已提交的 `verified_sha256`，不变更任何状态。 |
+| **`inspect_mesh_state`** | `full`, `requester` | 纯只读查询（`readOnlyHint: true`）工单状态、结构化产出、`patch_sha256` / `proposed_patch_sha256`（传入 `include_patch: true` 可展开补丁正文）与动态 `is_logically_expired`。 |
+
+> **关于 `write_mode: 'proposal'` 适用边界与结构化 `remediation` 的说明 (ADR-0007)**：
+> - **何时选用 `proposal` vs `direct`**：`write_mode` 默认保持 `'direct'`（兼容 ADR-0006 原地改盘）；当多个 IDE Agent 共享同一 `workspace_root` 并发协作时，可通过 `write_mode: 'proposal'`（CLI 对应 `dispatch --write-mode proposal` $\to$ `fulfill --proposed-patch-file` $\to$ `apply --id <ID> [--dry-run]`）实现 Worker 零改盘交付与 Requester 受控落盘。
+> - **工程代价与限制**：`apply_contract_patch` 依赖本机 `PATH` 中具备 `git` 命令以执行 `git apply`；`proposed_patch` 上限为 `512KB` UTF-8 统一文本补丁（不支持二进制补丁或 `120000` 符号链接模式），且采用全文件 SHA-256 严格基线锁而非自动三方合并。
+> - **结构化自愈信封**：所有非 `COMPLETED` 响应分支均携带 `remediation: { action, retryable, hint }`，支持脚本与智能体无歧义地判定自愈动作。
 
 > 💡 **架构决策记录 (ADR) 与工程验证沉淀**：
 > - [ADR-0001: 采用跨宿主 SQLite WAL 总线与人工调度即时轮询模型](docs/adr/0001-cross-host-sqlite-wal-and-poll-model_zh.md)（为什么采用 `node:sqlite` WAL + `poll_next_task`，而非 60s 长轮询挂起或单连接 MCP Tasks）
@@ -354,6 +362,7 @@ npx ferrycat daemon --agent workbuddy --once
 > - [ADR-0004: 审议分离协议、TOCTOU 软失败缓冲与审查期不可变基线规范](docs/adr/0004-review-mutation-separation-and-toctou-buffer_zh.md)（如何彻底规避审查者“边审边修”或并发写入引发的工单报废；真实案例见 2026-10-27 真实总线工单 `fc_1793098036393_aea8bb9b` 漂移拦截）
 > - [ADR-0005: 受控守护进程、短事务 CAS 租约与安全执行边界](docs/adr/0005-controlled-daemon-and-process-supervision_zh.md)（微秒级原子 CAS 租约如何防死锁、声明式 handler 如何将任意 Shell 注入面彻底收敛）
 > - [ADR-0006: 读写双轨 TOCTOU 语义与变更型任务双哈希交单存证协议](docs/adr/0006-dual-track-mutation-fulfillment_zh.md)（为什么 `implementation` / `test_generation` 任务在 `pointers` 保留修改前基线并在 `verified_sha256` 落库修改后产物哈希；实战案例：`fc_1793100801409_4eedf544`）
+> - [ADR-0007: 按角色裁剪的 MCP 工具面、活跃指针冲突预警、零改盘提案模式与结构化自愈信封](docs/adr/0007-scoped-mcp-surface-proposal-patch-and-remediation_zh.md)（`ToolAnnotations`、`FERRYCAT_ROLE` 角色裁剪、并发重叠预警、`write_mode: 'proposal'` + `apply_contract_patch` 闭环及机器可分支 `remediation`）
 > - [FerryCat 演进路线图 (Roadmap)](docs/roadmap_zh.md)
 
 ---

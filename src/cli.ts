@@ -14,6 +14,7 @@ import {
   type ExecSpec,
 } from './supervisor.js';
 import {
+  ApplyContractPatchSchema,
   DispatchContractSchema,
   ExtendTtlSchema,
   FailContractSchema,
@@ -48,6 +49,7 @@ Commands:
   poll        Atomically claim the oldest SUBMITTED contract for an agent
   verify      Read-only pre-flight check of on-disk pointer files against baseline (ADR-0004)
   fulfill     Submit execution or review results (with 1-strike TOCTOU soft-failure buffer)
+  apply       Verify baseline SHA-256 lock and atomically apply a proposal patch (ADR-0007)
   release     Return a CLAIMED contract you hold back to the queue tail (max 3 releases)
   extend      Heartbeat renewal of execution window for a CLAIMED contract (max 5 extensions)
   fail        Explicitly mark a CLAIMED contract you hold as terminal FAILED with reason
@@ -78,17 +80,19 @@ Examples:
   ferrycat-cli worker --agent workbuddy --mode=exec --once --exec-file ./scripts/review.js`;
 
 const SUBCOMMAND_HELP: Record<string, string> = {
-  dispatch: `Usage: ferrycat-cli dispatch [--agent <requester>] [--patch-file <path>] [--file <path|->] ['{...}']
+  dispatch: `Usage: ferrycat-cli dispatch [--agent <requester>] [--write-mode <direct|proposal>] [--patch-file <path>] [--file <path|->] ['{...}']
 
 Dispatches a new contract and computes full-file SHA-256 fingerprints for all pointer files.
 
 Options:
-  --agent <id>          Requester agent identifier (overrides requester_agent in payload)
-  --patch-file <path>   Optional unified git diff file path to attach as self-contained git_patch (FC-202)
-  --file <path | ->     JSON payload file path, or "-" to read from stdin
+  --agent <id>                  Requester agent identifier (overrides requester_agent in payload)
+  --write-mode <direct|proposal> Mutation fulfillment mode for implementation/test_generation (default: direct, ADR-0007)
+  --patch-file <path>           Optional unified git diff file path to attach as self-contained git_patch (FC-202)
+  --file <path | ->             JSON payload file path, or "-" to read from stdin
 
 Examples:
   ferrycat-cli dispatch --file dispatch.json
+  ferrycat-cli dispatch --file dispatch.json --write-mode proposal
   ferrycat-cli dispatch --file dispatch.json --patch-file changes.patch
   cat dispatch.json | ferrycat-cli dispatch --agent antigravity -`,
 
@@ -114,21 +118,39 @@ Options:
 Examples:
   ferrycat-cli verify --id fc_1792754417178_48cca09f --agent workbuddy`,
 
-  fulfill: `Usage: ferrycat-cli fulfill [--id <contract_id>] [--agent <worker_id>] [--token <claim_token>] [--summary <text>] [--file <path|->] ['{...}']
+  fulfill: `Usage: ferrycat-cli fulfill [--id <contract_id>] [--agent <worker_id>] [--token <claim_token>] [--summary <text>] [--proposed-patch-file <path>] [--file <path|->] ['{...}']
 
-Submits execution or review results for a CLAIMED contract. Enforces TOCTOU fingerprint verification
-(with 1-strike soft-failure buffering per ADR-0004) and Ajv JSON Schema validation.
+Submits execution or review results for a CLAIMED contract. Enforces Dual-Track TOCTOU fingerprint
+verification (ADR-0004 / ADR-0006 / ADR-0007) and Ajv JSON Schema validation.
 
 Options:
-  --id <contract_id>    Contract ID to fulfill
-  --agent <id>          Holder worker agent identifier
-  --token <claim_token> Exclusive lease token returned by poll (or FERRYCAT_CLAIM_TOKEN env)
-  --summary <text>      Result summary text (can be used directly when structured_output is not needed)
-  --file <path | ->     JSON payload file path, or "-" to read from stdin
+  --id <contract_id>            Contract ID to fulfill
+  --agent <id>                  Holder worker agent identifier
+  --token <claim_token>         Exclusive lease token returned by poll (or FERRYCAT_CLAIM_TOKEN env)
+  --summary <text>              Result summary text (can be used directly when structured_output is not needed)
+  --proposed-patch-file <path>  Unified diff file path for write_mode="proposal" contracts (ADR-0007)
+  --file <path | ->             JSON payload file path, or "-" to read from stdin
 
 Examples:
   ferrycat-cli fulfill --id fc_123 --agent workbuddy --token <token> --summary "Audit passed cleanly."
+  ferrycat-cli fulfill --id fc_123 --agent workbuddy --token <token> --summary "Proposed fix" --proposed-patch-file fix.patch
   cat fulfill.json | ferrycat-cli fulfill --agent workbuddy -`,
+
+  apply: `Usage: ferrycat-cli apply --id <contract_id> [--agent <requester_id>] [--dry-run] [--file <path|->] ['{...}']
+
+Verifies the cryptographic dispatch baseline SHA-256 lock and atomically applies a COMPLETED
+contract's proposed_patch via git apply (ADR-0007). Refuses with PROPOSAL_CONFLICT if any baseline
+file drifted on disk (zero fuzzy merging, zero overwrites).
+
+Options:
+  --id <contract_id>    COMPLETED proposal contract ID to apply (required)
+  --agent <id>          Optional requester agent identifier for audit attribution
+  --dry-run             Verify baseline SHA-256 lock and run "git apply --check" without writing to disk
+  --file <path | ->     JSON payload file path, or "-" to read from stdin
+
+Examples:
+  ferrycat-cli apply --id fc_123 --dry-run
+  ferrycat-cli apply --id fc_123 --agent antigravity`,
 
   release: `Usage: ferrycat-cli release --id <contract_id> [--agent <worker_id>] [--token <claim_token>] [--reason <text>]
 
@@ -501,6 +523,23 @@ function parseArgs(argv: string[]): ParsedCliArgs {
         throw new Error(`Patch file not found: "${patchPath}" (resolved: "${resolvedPatch}").`);
       }
       flagOverrides.git_patch = fs.readFileSync(resolvedPatch, 'utf8');
+    } else if (token === '--proposed-patch-file') {
+      const patchPath = requireFlagValue('--proposed-patch-file', rest[++i]);
+      const resolvedPatch = path.resolve(expandTilde(patchPath));
+      if (!fs.existsSync(resolvedPatch)) {
+        throw new Error(
+          `Proposed patch file not found: "${patchPath}" (resolved: "${resolvedPatch}").`
+        );
+      }
+      flagOverrides.proposed_patch = fs.readFileSync(resolvedPatch, 'utf8');
+    } else if (token === '--write-mode') {
+      const wm = requireFlagValue('--write-mode', rest[++i]).trim();
+      if (wm !== 'direct' && wm !== 'proposal') {
+        throw new Error(`Invalid --write-mode "${wm}": expected "direct" or "proposal".`);
+      }
+      flagOverrides.write_mode = wm;
+    } else if (token === '--include-patch') {
+      flagOverrides.include_patch = true;
     } else if (token === '--limit') {
       const rawLimit = requireFlagValue('--limit', rest[++i]);
       const num = Number(rawLimit);
@@ -908,6 +947,14 @@ function formatInspectTable(
     if (c.salvaged_result) {
       lines.push(`Salvaged : Preserved in salvaged_result (pass --json to inspect full payload)`);
     }
+    if (c.write_mode === 'proposal') {
+      const appliedInfo = c.proposal_applied_at
+        ? `applied at ${new Date(Number(c.proposal_applied_at)).toISOString()}`
+        : c.proposed_patch_sha256
+          ? `ready to apply (${c.proposed_patch_bytes} bytes, sha256=${String(c.proposed_patch_sha256).slice(0, 12)}...)`
+          : 'pending worker delivery';
+      lines.push(`Proposal : write_mode=proposal (${appliedInfo})`);
+    }
   }
 
   lines.push(`\nTip: pass --json (or --format=json) for full raw JSON output.`);
@@ -963,7 +1010,7 @@ async function main(): Promise<void> {
   try {
     // Auto-detect piped stdin for payload-consuming commands when neither --file nor positional JSON was passed
     if (
-      (command === 'dispatch' || command === 'fulfill') &&
+      (command === 'dispatch' || command === 'fulfill' || command === 'apply') &&
       !parsed.hasExplicitPayloadSource &&
       !process.stdin.isTTY
     ) {
@@ -1006,6 +1053,12 @@ async function main(): Promise<void> {
       case 'fulfill': {
         engine = new FerryCatEngine();
         output = engine.fulfillContract(FulfillContractSchema.parse(data));
+        console.log(JSON.stringify(output, null, 2));
+        break;
+      }
+      case 'apply': {
+        engine = new FerryCatEngine();
+        output = engine.applyContractPatch(ApplyContractPatchSchema.parse(data));
         console.log(JSON.stringify(output, null, 2));
         break;
       }
@@ -1222,7 +1275,7 @@ async function main(): Promise<void> {
       }
       default:
         throw new Error(
-          `Unknown subcommand "${command}". Supported commands: dispatch, poll, verify, fulfill, release, extend, fail, inspect, worker, daemon, demo, init. Run "ferrycat-cli --help" for usage.`
+          `Unknown subcommand "${command}". Supported commands: dispatch, poll, verify, fulfill, apply, release, extend, fail, inspect, worker, daemon, demo, init. Run "ferrycat-cli --help" for usage.`
         );
     }
   } catch (err) {

@@ -45,4 +45,4 @@ We split `fulfill_contract` and `verify_contract` verification into two determin
 
 ## 3. Trade-Offs & Boundaries
 
-- **Shared-Workspace Concurrency**: Because mutation tasks modify files in place inside `workspace_root`, dispatching concurrent mutation contracts that touch overlapping files in the same working tree will cause the second contract's pre-claim or post-completion check to detect drift. Callers should serialize overlapping `implementation` contracts or isolate them via git worktrees.
+- **Shared-Workspace Concurrency**: Because mutation tasks modify files in place inside `workspace_root` under the default `write_mode: 'direct'`, dispatching concurrent mutation contracts that touch overlapping files in the same working tree will cause the second contract's pre-claim or post-completion check to detect drift. Callers should serialize overlapping `implementation` contracts, isolate them via git worktrees, or opt into `write_mode: 'proposal'` + `apply_contract_patch` ([ADR-0007](0007-scoped-mcp-surface-proposal-patch-and-remediation.md)).

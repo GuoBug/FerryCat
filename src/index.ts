@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { FerryCatEngine } from './engine.js';
+import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
+import { classifyThrownErrorRemediation, FerryCatEngine } from './engine.js';
 import {
+  ApplyContractPatchShape,
   DispatchContractShape,
   ExtendTtlShape,
   FailContractShape,
@@ -14,6 +16,7 @@ import {
   ReleaseContractShape,
   VerifyContractShape,
 } from './schemas.js';
+import type { FerryCatRole } from './types.js';
 
 function loadPackageVersion(): string {
   try {
@@ -26,6 +29,149 @@ function loadPackageVersion(): string {
 }
 
 const PKG_VERSION = loadPackageVersion();
+
+const VALID_ROLES: ReadonlySet<FerryCatRole> = new Set(['full', 'requester', 'worker']);
+
+export function resolveMcpRole(
+  argv: string[] = process.argv,
+  env: NodeJS.ProcessEnv = process.env
+): FerryCatRole {
+  let cliRoleRaw: string | undefined;
+  let hasCliRoleFlag = false;
+
+  for (let i = 2; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === '--role') {
+      hasCliRoleFlag = true;
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        cliRoleRaw = next;
+        i += 1;
+      } else {
+        cliRoleRaw = '';
+      }
+    } else if (token.startsWith('--role=')) {
+      hasCliRoleFlag = true;
+      cliRoleRaw = token.slice('--role='.length);
+    }
+  }
+
+  if (hasCliRoleFlag) {
+    const candidate = (cliRoleRaw ?? '').trim();
+    if (!VALID_ROLES.has(candidate as FerryCatRole)) {
+      throw new Error(
+        `Invalid --role "${cliRoleRaw ?? ''}": expected one of "full", "requester", or "worker" (ADR-0007).`
+      );
+    }
+    return candidate as FerryCatRole;
+  }
+
+  if (env.FERRYCAT_ROLE !== undefined) {
+    const candidate = env.FERRYCAT_ROLE.trim();
+    if (!VALID_ROLES.has(candidate as FerryCatRole)) {
+      throw new Error(
+        `Invalid FERRYCAT_ROLE="${env.FERRYCAT_ROLE}": expected one of "full", "requester", or "worker" (ADR-0007).`
+      );
+    }
+    return candidate as FerryCatRole;
+  }
+
+  return 'full';
+}
+
+const ROLE_TOOL_ALLOWLIST: Readonly<Record<FerryCatRole, ReadonlySet<string>>> = {
+  full: new Set([
+    'dispatch_contract',
+    'poll_next_task',
+    'fulfill_contract',
+    'inspect_mesh_state',
+    'release_contract',
+    'extend_ttl',
+    'fail_contract',
+    'verify_contract',
+    'apply_contract_patch',
+  ]),
+  requester: new Set([
+    'dispatch_contract',
+    'inspect_mesh_state',
+    'verify_contract',
+    'apply_contract_patch',
+  ]),
+  worker: new Set([
+    'poll_next_task',
+    'verify_contract',
+    'fulfill_contract',
+    'extend_ttl',
+    'release_contract',
+    'fail_contract',
+  ]),
+};
+
+export const TOOL_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
+  inspect_mesh_state: {
+    title: 'Inspect Mesh State',
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  verify_contract: {
+    title: 'Verify Contract Baseline',
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  dispatch_contract: {
+    title: 'Dispatch Contract',
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  poll_next_task: {
+    title: 'Poll Next Task',
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  fulfill_contract: {
+    title: 'Fulfill Contract',
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  release_contract: {
+    title: 'Release Contract to Queue',
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  extend_ttl: {
+    title: 'Extend Execution TTL',
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  fail_contract: {
+    title: 'Fail Contract',
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  apply_contract_patch: {
+    title: 'Apply Contract Proposal Patch',
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+};
 
 if (process.argv.includes('--version') || process.argv.includes('-v')) {
   console.log(PKG_VERSION);
@@ -41,19 +187,21 @@ if (
 Contract-driven cross-host AI agent handoff & review bus over MCP and SQLite WAL.
 
 Usage:
-  ferrycat                        Start MCP stdio server (for IDE/Host integration)
-  ferrycat --help | -h            Show this help message
-  ferrycat --version | -v         Print version
+  ferrycat [--role <full|requester|worker>]   Start MCP stdio server (for IDE/Host integration)
+  ferrycat --help | -h                        Show this help message
+  ferrycat --version | -v                     Print version
 
 Environment Variables:
   AGENT_NAME                      Default agent identity for this host (e.g., "antigravity", "workbuddy")
+  FERRYCAT_ROLE                   Scoped MCP toolset: "full" (default), "requester", or "worker" (ADR-0007)
   FERRYCAT_DB_PATH                Custom SQLite database path (default: ~/.ferrycat/mesh.db)
 
-Exposed MCP Tools (8):
-  dispatch_contract               Dispatch a contract locking full-file SHA-256 pointers
+Exposed MCP Tools (9 in "full" role):
+  dispatch_contract               Dispatch a contract locking full-file SHA-256 pointers (with overlap detection)
   poll_next_task                  Atomically claim oldest SUBMITTED contract & verify pointers
-  verify_contract                 Read-only pre-flight check of on-disk pointer files (ADR-0004)
-  fulfill_contract                Submit results (with TOCTOU soft-failure buffering & Ajv schema validation)
+  verify_contract                 Read-only pre-flight / post-completion check of on-disk pointer files
+  fulfill_contract                Submit review or mutation deliverables (Track A read-only / Track B direct or proposal)
+  apply_contract_patch            Verify baseline SHA-256 lock and atomically apply a proposal patch via git apply
   release_contract                Return CLAIMED contract to queue tail (max 3 releases)
   extend_ttl                      Heartbeat renewal of execution window (max 5 extensions)
   fail_contract                   Mark CLAIMED contract as terminal FAILED with reason
@@ -62,11 +210,22 @@ Exposed MCP Tools (8):
 CLI Subcommands (same binary: \`npx ferrycat <command>\`):
   demo                            Zero-config sandbox walkthrough of the full lifecycle (no MCP setup)
   init                            Detect installed MCP hosts and add FerryCat to their configs
-  dispatch | poll | verify | fulfill | release | extend | fail | inspect | worker | daemon
+  dispatch | poll | verify | fulfill | apply | release | extend | fail | inspect | worker | daemon
   Run \`ferrycat-cli --help\` (after a global install) for the full CLI reference.`);
   process.exit(0);
 }
 
+let activeRole: FerryCatRole;
+try {
+  activeRole = resolveMcpRole(process.argv, process.env);
+} catch (roleErr) {
+  process.stderr.write(
+    `[FerryCat Fatal] ${roleErr instanceof Error ? roleErr.message : String(roleErr)}\n`
+  );
+  process.exit(1);
+}
+
+const allowedTools = ROLE_TOOL_ALLOWLIST[activeRole];
 const engine = new FerryCatEngine();
 
 const server = new McpServer({
@@ -74,169 +233,19 @@ const server = new McpServer({
   version: PKG_VERSION,
 });
 
-// Tool 1: dispatch_contract
-server.tool(
-  'dispatch_contract',
-  `Dispatch a task or code review contract to another local AI agent host via the shared SQLite WAL mesh.
-
-### Purpose
-Registers a new contract in SUBMITTED status with full-file SHA-256 fingerprint snapshots of all target files, establishing an immutable baseline for cross-host verification.
-
-### Usage Guidelines
-- When to use: Use when requesting code reviews, architecture audits, implementation, or test generation from a target agent (e.g., target_agent="workbuddy" or "antigravity").
-- When NOT to use:
-  - Do NOT use to claim or execute tasks (use poll_next_task).
-  - Do NOT use to check task status or inspect outputs (use inspect_mesh_state).
-  - Do NOT use if the target host does not share the same local filesystem access to workspace_root.
-- Prerequisites: workspace_root must be a valid directory accessible by both hosts. Pointer files must exist on disk and be saved. Sensitive files (.env, keys, credentials, .git/config) and path escapes are strictly blocked.
-
-### Behavior & Side Effects
-- Mutates database: Synchronously inserts a single row into contracts with status='SUBMITTED' in SQLite WAL (~/.ferrycat/mesh.db).
-- SHA-256 Snapshot: Computes 64-char hex SHA-256, byte size, and first/last lines for each pointer. Emits a warning if any file was modified within the last 3 seconds (indicating unsaved IDE buffers).
-- Lifecycle & Expiry: Starts the queue_ttl_sec countdown (default: 1800s / 30m). If the target agent never claims it before queue_ttl_sec elapses, the contract lazily transitions to TIMED_OUT.
-- Once claimed, execution is governed by exec_ttl_sec (tiered default: 1800s for review/audit, 300s for implementation/test).
-
-### Return Value
-Returns { contract_id: string, status: 'SUBMITTED', created_at: number, files: Array<{ path, size, mtime_ms, sha256, first_line, last_line, line_range? }>, warning?: string }. Note: requester_agent / target_agent / task_type / title / TTLs are NOT echoed back — read them via inspect_mesh_state if needed.`,
-  DispatchContractShape,
-  async (args) => {
-    try {
-      const result = engine.dispatchContract(args);
-      return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-      };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }],
-      };
-    }
-  }
-);
-
-// Tool 2: poll_next_task
-server.tool(
-  'poll_next_task',
-  `Atomically claim the oldest pending SUBMITTED contract assigned to this agent and verify local file fingerprints.
-
-### Purpose
-Retrieves and claims next available contract work for the current agent, transitioning it from SUBMITTED to CLAIMED.
-
-### Usage Guidelines
-- When to use: Call periodically or when notified to discover and atomically take ownership of pending tasks assigned to your agent_id.
-- When NOT to use:
-  - Do NOT use to non-destructively inspect queue depth or monitor status without claiming (use inspect_mesh_state).
-  - Do NOT use to create contracts (use dispatch_contract).
-- IMPORTANT (ADR-0004): Pointers are an immutable baseline snapshot ("what I read"). Never edit pointer files directly on disk while holding a review contract; deliver any proposed code fixes via structured_output.fixes in fulfill_contract.
-
-### Behavior & Side Effects
-- Mutates database: Atomically claims the oldest SUBMITTED contract for agent_id using optimistic concurrency (UPDATE ... WHERE status='SUBMITTED', checked by changes===1). Starts the exec_ttl_sec window.
-- Lazy TTL sweep: Automatically sweeps and marks expired contracts as TIMED_OUT using lock-free read-before-write probing.
-- Fingerprint verification: Verifies Existence -> Byte Size -> SHA-256 for all pointers. If on-disk files were altered or missing, marks the contract POINTER_STALE and transparently advances to claim the next valid candidate in the queue.
-
-### Return Value
-- When work is claimed: { ok: true, has_task: true, status: 'CLAIMED', contract: { contract_id, requester_agent, target_agent, task_type, title, context_summary, workspace_root, pointers, contract_schema, claimed_at, exec_ttl_sec } }.
-- When queue is empty: { ok: true, has_task: false, message: 'No pending contracts for agent "<agent_id>"' }.`,
-  PollNextTaskShape,
-  async (args) => {
-    try {
-      const result = await engine.pollNextTask(args);
-      return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-      };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }],
-      };
-    }
-  }
-);
-
-// Tool 3: fulfill_contract
-server.tool(
-  'fulfill_contract',
-  `Submit execution or review deliverables for a CLAIMED contract, with TOCTOU soft-failure buffering and Ajv JSON Schema validation.
-
-### Purpose
-Delivers the final output of a task, verifies that the code baseline was not mutated during execution, validates structured payloads, and transitions the contract to terminal COMPLETED.
-
-### Usage Guidelines
-- When to use: Use after completing task work to deliver result_summary, optional structured_output, and optional artifacts_pointers.
-- When NOT to use:
-  - Do NOT use if you cannot complete the task (use release_contract to re-queue, or fail_contract to record failure).
-  - Do NOT use if you modified pointer files directly on disk. If modified accidentally, run "git stash" or restore the files, run verify_contract, and pass proposed fixes inside structured_output.fixes.
-
-### Behavior & Side Effects
-- Authorization: Caller agent_id must match target_agent of the claimed contract.
-- TOCTOU Guard & Soft-Failure Buffer (ADR-0004) — exactly ONE recoverable rejection:
-  - 1st blocked fulfill: returns status='RETRY_NEEDED', keeps the contract CLAIMED, renews the execution window (claimed_at=now), and lists dirty_files with restore instructions.
-  - 2nd blocked fulfill: transitions to terminal status='POINTER_STALE', preserving your summary and payload in salvaged_result_json so the work is not lost.
-  - Only ONE rejection is recoverable: restore/stash the files BEFORE retrying, and call verify_contract first so a stray second attempt cannot burn the buffer.
-- Schema Validation: If contract_schema was defined, validates structured_output via cached Ajv validator. Failures 1 & 2 return RETRY_NEEDED with flattened error paths and renew the execution window; 3rd failure transitions to terminal VALIDATION_FAILED.
-- On Success: Transitions to terminal status='COMPLETED', recording result_summary, structured_output, artifacts_pointers, and verified SHA-256 snapshot.
-
-### Return Value
-Returns { ok: boolean, contract_id: string, status: 'COMPLETED' | 'RETRY_NEEDED' | 'POINTER_STALE' | 'VALIDATION_FAILED', retry_count: number, max_retries: number, toctou_strike?: number, max_toctou_strikes?: number, dirty_files?: Array<{ path, reason, detail }>, validation_errors?: string[], message: string }.`,
-  FulfillContractShape,
-  async (args) => {
-    try {
-      const result = engine.fulfillContract(args);
-      return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-      };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }],
-      };
-    }
-  }
-);
-
-// Tool 4: inspect_mesh_state
-server.tool(
-  'inspect_mesh_state',
-  `Strictly read-only query of contracts, execution progress, outputs, diagnostic counters, and failure causes.
-
-### Purpose
-Provides comprehensive observability into the multi-agent mesh state without acquiring database locks or mutating rows.
-
-### Usage Guidelines
-- When to use:
-  - Check whether a contract you dispatched has been claimed or completed.
-  - Inspect result summaries, structured outputs, or salvaged results of completed/stale contracts.
-  - Monitor queue depth or pending contracts for a specific agent via target_agent filter.
-- When NOT to use:
-  - Do NOT use to claim tasks (use poll_next_task).
-  - Do NOT use to dispatch tasks (use dispatch_contract).
-  - Do NOT use to verify on-disk file pointer hygiene (use verify_contract).
-
-### Behavior & Side Effects
-- Zero side effects: Pure read-only SELECT query against SQLite WAL. Never alters rows or triggers sweeps.
-- Dynamically calculates is_logically_expired: true when a contract has exceeded its queue or execution TTL based on the current timestamp, even before the next lazy sweep runs.
-
-### Return Value
-Returns { total_returned: number, contracts: Array<{ contract_id, requester_agent, target_agent, task_type, title, status, is_logically_expired, created_at, claimed_at, completed_at, retry_count, extend_count, release_count, toctou_strike, result_summary, structured_output, artifacts_pointers, error_reason, salvaged_result, verified_sha256 }> }.`,
-  InspectMeshStateShape,
-  async (args) => {
-    try {
-      const result = engine.inspectMeshState(args);
-      return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-      };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }],
-      };
-    }
-  }
-);
+function formatToolError(err: unknown) {
+  const message = err instanceof Error ? err.message : String(err);
+  const remediation = classifyThrownErrorRemediation(err);
+  return {
+    isError: true,
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify({ ok: false, error: message, remediation }, null, 2),
+      },
+    ],
+  };
+}
 
 function toToolResult(run: () => unknown) {
   try {
@@ -245,118 +254,251 @@ function toToolResult(run: () => unknown) {
       content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      isError: true,
-      content: [
-        { type: 'text' as const, text: JSON.stringify({ ok: false, error: message }, null, 2) },
-      ],
-    };
+    return formatToolError(err);
   }
 }
 
-// Tool 5: release_contract
-server.tool(
-  'release_contract',
-  `Hand a CLAIMED contract back to the queue tail as SUBMITTED with a fresh queue window.
+async function toAsyncToolResult(run: () => Promise<unknown>) {
+  try {
+    const result = await run();
+    return {
+      content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],
+    };
+  } catch (err) {
+    return formatToolError(err);
+  }
+}
+
+// Tool 1: dispatch_contract
+if (allowedTools.has('dispatch_contract')) {
+  server.registerTool(
+    'dispatch_contract',
+    {
+      title: TOOL_ANNOTATIONS.dispatch_contract.title,
+      description: `Dispatch a task or code review contract to another local AI agent host via the shared SQLite WAL mesh.
 
 ### Purpose
-Allows an agent holding a claimed task to safely release ownership back to the queue without failing or aborting the task.
+Registers a new contract in SUBMITTED status with full-file SHA-256 fingerprint snapshots of all target files, establishing an immutable baseline for cross-host verification and emitting active pointer overlap warnings.
 
 ### Usage Guidelines
-- When to use: Use when your agent claimed a task by mistake, encounters missing local dependencies/tools, or needs to switch git branches before processing.
+- When to use: Use when requesting code reviews, architecture audits, implementation, or test generation from a target agent (e.g., target_agent="workbuddy" or "antigravity").
+- Mutation Write Modes (ADR-0006 / ADR-0007):
+  - write_mode="direct" (default for implementation / test_generation): Worker edits pointer files directly on disk and commits post-mutation SHA-256 hashes at fulfill time.
+  - write_mode="proposal": Worker is forbidden from editing disk files and must deliver a unified git diff in proposed_patch; requester reviews and atomically applies it via apply_contract_patch. Recommended when concurrent agents share workspace_root.
 - When NOT to use:
-  - Do NOT use if the task permanently failed or cannot ever be completed (use fail_contract).
-  - Do NOT use if you simply need more time to finish active execution (use extend_ttl).
-- Prerequisites: Caller must be the current holder (agent_id matches target_agent) and contract status must be CLAIMED.
+  - Do NOT use to claim or execute tasks (use poll_next_task).
+  - Do NOT use to check task status or inspect outputs (use inspect_mesh_state).
+  - Do NOT pass write_mode on read-only tasks (code_review / architecture_audit).
 
 ### Behavior & Side Effects
-- Mutates database: Resets claimed_at=NULL, updates queued_at=nowMs, resets extend_count=0 (renewal quota is per holder), and increments release_count.
-- Preserves retry_count: The schema validation circuit-breaker quota is contract-level; releasing a contract cannot launder previously consumed retry attempts.
-- Audit history: Appends reason to error_reason history ("RELEASED_BY_HOLDER: <reason> | prev: ...").
-- Limits: Maximum 3 releases per contract. Refused once the contract reaches its absolute lifetime ceiling (nowMs >= created_at + 4 * queue_ttl_sec).
+- Mutates local SQLite database (~/.ferrycat/mesh.db) only; makes zero network requests.
+- Active Pointer Overlap Detection (ADR-0007): Checks non-expired SUBMITTED / CLAIMED contracts in the same workspace_root and populates overlapping_contracts + warning if pointer files intersect.
 
 ### Return Value
-Returns { ok: boolean, contract_id: string, status: 'SUBMITTED' | 'CLAIMED' | 'TIMED_OUT', release_count: number, max_releases: number, message: string }.`,
-  ReleaseContractShape,
-  async (args) => toToolResult(() => engine.releaseContract(args))
-);
+Returns { contract_id, status: 'SUBMITTED', created_at, write_mode?, files, patch_sha256?, patch_bytes?, overlapping_contracts?, warning? }.`,
+      inputSchema: DispatchContractShape,
+      annotations: TOOL_ANNOTATIONS.dispatch_contract,
+    },
+    async (args) => toToolResult(() => engine.dispatchContract(args))
+  );
+}
+
+// Tool 2: poll_next_task
+if (allowedTools.has('poll_next_task')) {
+  server.registerTool(
+    'poll_next_task',
+    {
+      title: TOOL_ANNOTATIONS.poll_next_task.title,
+      description: `Atomically claim the oldest pending SUBMITTED contract assigned to this agent and verify local file fingerprints.
+
+### Purpose
+Retrieves and claims next available contract work for the current agent, transitioning it from SUBMITTED to CLAIMED.
+
+### Usage Guidelines
+- When to use: Call to discover and atomically take ownership of pending tasks assigned to your agent_id.
+- When NOT to use:
+  - Do NOT use to non-destructively inspect queue depth or monitor status without claiming (use inspect_mesh_state).
+  - Do NOT use to create contracts (use dispatch_contract).
+- Delivery Track Rules (check contract.task_type & contract.write_mode):
+  - Read-only tasks (code_review / architecture_audit): NEVER edit pointer files on disk; place suggested diffs in structured_output.fixes (ADR-0004).
+  - Mutation tasks with write_mode="direct": Edit target files on disk; post-mutation SHA-256 hashes are snapshotted at fulfill_contract (ADR-0006).
+  - Mutation tasks with write_mode="proposal": NEVER edit pointer files on disk; deliver a unified diff via proposed_patch in fulfill_contract (ADR-0007).
+
+### Return Value
+- When work is claimed: { has_task: true, status: 'CLAIMED', contract: { contract_id, requester_agent, target_agent, task_type, write_mode, title, context_summary, workspace_root, pointers, contract_schema, claimed_at, exec_ttl_sec, claim_token } }.
+- When stale or empty: { has_task: false, status?, stale_error?, remediation?, message? }.`,
+      inputSchema: PollNextTaskShape,
+      annotations: TOOL_ANNOTATIONS.poll_next_task,
+    },
+    async (args) => toAsyncToolResult(() => engine.pollNextTask(args))
+  );
+}
+
+// Tool 3: fulfill_contract
+if (allowedTools.has('fulfill_contract')) {
+  server.registerTool(
+    'fulfill_contract',
+    {
+      title: TOOL_ANNOTATIONS.fulfill_contract.title,
+      description: `Submit execution or review deliverables for a CLAIMED contract under Dual-Track TOCTOU verification (ADR-0004 / ADR-0006 / ADR-0007) and Ajv JSON Schema validation.
+
+### Purpose
+Delivers task outputs, enforces track-specific workspace integrity and cryptographic SHA-256 auditing, validates structured payloads, and transitions the contract to terminal COMPLETED.
+
+### Track-Specific Fulfillment Rules
+1. **Track A — Read-Only Audit (code_review | architecture_audit, ADR-0004)**:
+   - Pointer files on disk MUST remain 100% unchanged (verifyAllPointers). Pass suggested code fixes in structured_output.fixes.
+   - Accidental disk edits trigger a 1-strike recoverable RETRY_NEEDED buffer (restore via git checkout/stash, call verify_contract, then retry); a 2nd dirty attempt transitions to terminal POINTER_STALE while salvaging your output.
+2. **Track B1 — Direct Mutation (implementation | test_generation with write_mode="direct", default, ADR-0006)**:
+   - Editing pointer files on disk and creating declared artifacts_pointers files is expected and permitted (SECURITY_REJECTED and FILE_MISSING remain hard blockers).
+   - Post-mutation full-file SHA-256 hashes are committed into verified_sha256 while pointers preserves the pre-mutation baseline.
+3. **Track B2 — Zero-Write Proposal Mode (implementation | test_generation with write_mode="proposal", ADR-0007)**:
+   - Pointer files on disk MUST remain 100% unchanged (enforced by the same 1-strike TOCTOU guard as Track A).
+   - You MUST provide a valid non-empty unified git diff (<= 512KB) in proposed_patch touching only safe workspace paths and declared existing pointer files (or new files from /dev/null). Missing or invalid patches return recoverable RETRY_NEEDED (remediation.action="FIX_PATCH_AND_RESUBMIT").
+
+### Return Value
+Returns { ok, contract_id, status: 'COMPLETED' | 'RETRY_NEEDED' | 'POINTER_STALE' | 'VALIDATION_FAILED' | 'TIMED_OUT', retry_count, max_retries, toctou_strike?, max_toctou_strikes?, dirty_files?, validation_errors?, no_op?, proposed_patch_sha256?, proposed_patch_bytes?, remediation?, message }.`,
+      inputSchema: FulfillContractShape,
+      annotations: TOOL_ANNOTATIONS.fulfill_contract,
+    },
+    async (args) => toToolResult(() => engine.fulfillContract(args))
+  );
+}
+
+// Tool 4: inspect_mesh_state
+if (allowedTools.has('inspect_mesh_state')) {
+  server.registerTool(
+    'inspect_mesh_state',
+    {
+      title: TOOL_ANNOTATIONS.inspect_mesh_state.title,
+      description: `Strictly read-only query of contracts, execution progress, outputs, proposal patches, diagnostic counters, and failure causes.
+
+### Purpose
+Provides comprehensive observability into the multi-agent mesh state without acquiring database write locks or mutating rows.
+
+### Behavior & Side Effects
+- Zero side effects: Pure read-only SELECT query against local SQLite WAL. Never alters rows or triggers sweeps.
+- Pass include_patch=true to expand raw git_patch and proposed_patch payloads (omitted by default to conserve context tokens).
+
+### Return Value
+Returns { total_returned, contracts: Array<{ contract_id, requester_agent, target_agent, task_type, write_mode, title, status, is_logically_expired, created_at, claimed_at, completed_at, proposal_applied_at, retry_count, extend_count, release_count, toctou_strike, result_summary, structured_output, artifacts_pointers, proposed_patch_sha256, proposed_patch_bytes, proposed_patch?, error_reason, salvaged_result, verified_sha256 }> }.`,
+      inputSchema: InspectMeshStateShape,
+      annotations: TOOL_ANNOTATIONS.inspect_mesh_state,
+    },
+    async (args) => toToolResult(() => engine.inspectMeshState(args))
+  );
+}
+
+// Tool 5: release_contract
+if (allowedTools.has('release_contract')) {
+  server.registerTool(
+    'release_contract',
+    {
+      title: TOOL_ANNOTATIONS.release_contract.title,
+      description: `Hand a CLAIMED contract back to the queue tail as SUBMITTED with a fresh queue window.
+
+### Behavior & Side Effects
+- Mutates database: Resets claimed_at=NULL, claim_token=NULL, updates queued_at=nowMs, resets extend_count=0 and toctou_strike=0, and increments release_count.
+- Preserves contract-level retry_count so schema validation retries cannot be laundered across releases.
+- Limits: Maximum 3 releases per contract; refused once past created_at + 4 * queue_ttl_sec.
+
+### Return Value
+Returns { ok, contract_id, status: 'SUBMITTED' | 'CLAIMED' | 'TIMED_OUT', release_count, max_releases, remediation?, message }.`,
+      inputSchema: ReleaseContractShape,
+      annotations: TOOL_ANNOTATIONS.release_contract,
+    },
+    async (args) => toToolResult(() => engine.releaseContract(args))
+  );
+}
 
 // Tool 6: extend_ttl
-server.tool(
-  'extend_ttl',
-  `Heartbeat renewal for long-running execution: restarts the active execution window of a CLAIMED contract.
-
-### Purpose
-Prevents execution timeout during deep reasoning, extensive test execution, or complex multi-step refactoring by resetting the execution clock.
-
-### Usage Guidelines
-- When to use: Call periodically during long-running tasks before the active exec_ttl_sec countdown expires.
-- When NOT to use:
-  - Do NOT use after the window has already expired (expired contracts transition to TIMED_OUT).
-  - Do NOT use to deliver task completion (use fulfill_contract).
-  - Do NOT use if abandoning the task (use release_contract or fail_contract).
-- Prerequisites: Caller must be the current holder and contract must be currently CLAIMED.
+if (allowedTools.has('extend_ttl')) {
+  server.registerTool(
+    'extend_ttl',
+    {
+      title: TOOL_ANNOTATIONS.extend_ttl.title,
+      description: `Heartbeat renewal for long-running execution: restarts the active execution window of a CLAIMED contract.
 
 ### Behavior & Side Effects
-- Mutates database: Resets claimed_at=nowMs (restarting the full exec_ttl_sec window from the current moment) and increments extend_count.
-- Quotas & Boundaries: Maximum 5 renewals per holder. Bounded by the contract's absolute lifetime ceiling (created_at + 4 * queue_ttl_sec); rejected if proposedExpiresAt > lifetimeDeadline.
+- Mutates database: Resets claimed_at=nowMs and increments extend_count (max 5 renewals per holder, bounded by created_at + 4 * queue_ttl_sec).
 
 ### Return Value
-Returns { ok: boolean, contract_id: string, status: 'CLAIMED' | 'TIMED_OUT', claimed_at?: number, expires_at?: number, extend_count: number, max_extends: number, message: string }.`,
-  ExtendTtlShape,
-  async (args) => toToolResult(() => engine.extendTtl(args))
-);
+Returns { ok, contract_id, status: 'CLAIMED' | 'TIMED_OUT', claimed_at?, expires_at?, extend_count, max_extends, remediation?, message }.`,
+      inputSchema: ExtendTtlShape,
+      annotations: TOOL_ANNOTATIONS.extend_ttl,
+    },
+    async (args) => toToolResult(() => engine.extendTtl(args))
+  );
+}
 
 // Tool 7: fail_contract
-server.tool(
-  'fail_contract',
-  `Explicitly mark a CLAIMED contract as terminal FAILED with a mandatory failure reason.
-
-### Purpose
-Immediately terminates a claimed task that cannot be completed, recording actionable diagnostic reasons and freeing the requester from waiting for the execution TTL to expire.
-
-### Usage Guidelines
-- When to use: Use when a task encounters an unrecoverable failure (e.g. fatal syntax error, broken test suite, missing required environment).
-- When NOT to use:
-  - Do NOT use if the task succeeded (use fulfill_contract).
-  - Do NOT use if the task is recoverable by another agent or retryable (use release_contract).
-- Prerequisites: Caller must be the current holder and reason must be non-empty.
+if (allowedTools.has('fail_contract')) {
+  server.registerTool(
+    'fail_contract',
+    {
+      title: TOOL_ANNOTATIONS.fail_contract.title,
+      description: `Explicitly mark a CLAIMED contract as terminal FAILED with a mandatory failure reason.
 
 ### Behavior & Side Effects
-- Mutates database: Sets status='FAILED', error_reason='WORKER_FAILED: <reason>', and completed_at=nowMs.
-- Late report handling: If the execution window already expired before fail_contract was called, the status becomes TIMED_OUT while faithfully preserving the worker's reason for the requester.
+- Destructive terminal transition: Sets status='FAILED', error_reason='WORKER_FAILED: <reason>', and completed_at=nowMs.
 
 ### Return Value
-Returns { ok: boolean, contract_id: string, status: 'FAILED' | 'TIMED_OUT', message: string }.`,
-  FailContractShape,
-  async (args) => toToolResult(() => engine.failContract(args))
-);
+Returns { ok, contract_id, status: 'FAILED' | 'TIMED_OUT', remediation?, message }.`,
+      inputSchema: FailContractShape,
+      annotations: TOOL_ANNOTATIONS.fail_contract,
+    },
+    async (args) => toToolResult(() => engine.failContract(args))
+  );
+}
 
 // Tool 8: verify_contract
-server.tool(
-  'verify_contract',
-  `Read-only pre-flight consistency check (ADR-0004): audits on-disk pointer files against the baseline SHA-256 snapshot.
-
-### Purpose
-Enables agents or automated scripts to verify that on-disk files match the contract's dispatched baseline before calling fulfill_contract, preventing accidental TOCTOU strikes.
-
-### Usage Guidelines
-- When to use: Call before fulfill_contract while holding a CLAIMED contract to confirm file cleanliness, or when investigating why a fulfill call was blocked.
-- When NOT to use:
-  - Do NOT use to deliver results (use fulfill_contract).
-  - Do NOT use to renew time (use extend_ttl).
-- ADR-0004 Rule: Pointers are an immutable review baseline. If verify_contract reports dirty files, restore or stash them (e.g., git stash or git checkout -- <file>) and deliver proposed changes inside structured_output.fixes.
+if (allowedTools.has('verify_contract')) {
+  server.registerTool(
+    'verify_contract',
+    {
+      title: TOOL_ANNOTATIONS.verify_contract.title,
+      description: `Read-only pre-flight and post-completion consistency check (ADR-0004 / ADR-0006 / ADR-0007): audits on-disk pointer files against the contract's SHA-256 baseline or committed post-mutation snapshot.
 
 ### Behavior & Side Effects
-- Zero side effects: Pure read-only operation. Never updates the database, never alters contract status, and never consumes a TOCTOU strike.
-- Complete pointer check: Verifies all pointer files on disk and returns every drifted file (reason: SIZE_MISMATCH, CONTENT_CHANGED, or FILE_MISSING).
+- Zero side effects: Pure read-only operation. Never updates SQLite state and never consumes a TOCTOU strike.
+- Track-aware verification:
+  - Read-only tasks & CLAIMED write_mode="proposal" contracts: checks immutable baseline SHA-256.
+  - CLAIMED write_mode="direct" mutation contracts: checks path safety & file existence while reporting modified files.
+  - COMPLETED mutation contracts: verifies on-disk files against committed verified_sha256.
 
 ### Return Value
-Returns { ok: true, valid: boolean, fulfillable: boolean, contract_id: string, status: ContractStatus, target_agent: string, toctou_strike: number, max_toctou_strikes: number, dirty_files: Array<{ path, reason, detail }>, message: string }. NOTE: valid only means every pointer still matches its dispatched baseline. fulfillable additionally requires the contract to be CLAIMED. A contract that already went terminal (FAILED / POINTER_STALE / COMPLETED) can report valid=true while fulfillable=false, so branch on fulfillable rather than valid before calling fulfill_contract.`,
-  VerifyContractShape,
-  async (args) => toToolResult(() => engine.verifyContract(args))
-);
+Returns { ok: true, valid, fulfillable, contract_id, status, target_agent, toctou_strike, max_toctou_strikes, dirty_files, remediation?, message }.`,
+      inputSchema: VerifyContractShape,
+      annotations: TOOL_ANNOTATIONS.verify_contract,
+    },
+    async (args) => toToolResult(() => engine.verifyContract(args))
+  );
+}
+
+// Tool 9: apply_contract_patch (ADR-0007)
+if (allowedTools.has('apply_contract_patch')) {
+  server.registerTool(
+    'apply_contract_patch',
+    {
+      title: TOOL_ANNOTATIONS.apply_contract_patch.title,
+      description: `Verify the cryptographic dispatch baseline SHA-256 lock and atomically apply a COMPLETED contract's proposed_patch to workspace_root via git apply (ADR-0007).
+
+### Purpose
+Completes the zero-write proposal loop (write_mode="proposal") by allowing the requester host to dry-run or atomically land a worker's unified diff only when the local baseline has not drifted.
+
+### Strict Preconditions & Safety Gates
+1. Contract must be in COMPLETED status with write_mode="proposal", non-empty proposed_patch, and proposal_applied_at === null (refuses duplicate application with ALREADY_APPLIED).
+2. Baseline Drift Lock: Every existing pointer file touched by proposed_patch must currently match its exact dispatched SHA-256 in pointers_json, and newly created files must not already exist on disk. Any drift immediately aborts with status="PROPOSAL_CONFLICT" (zero fuzzy merging, zero overwrites).
+3. Runs "git apply --check" in workspace_root; when dry_run is false, executes "git apply", computes post-apply SHA-256 hashes into verified_sha256, and records proposal_applied_at.
+
+### Return Value
+Returns { ok, contract_id, status: 'APPLIED' | 'DRY_RUN_OK' | 'ALREADY_APPLIED' | 'PROPOSAL_CONFLICT' | 'PRECONDITION_FAILED', dry_run, proposed_patch_sha256?, proposal_applied_at?, touched_files?, verified_sha256?, drifted_files?, git_check_error?, remediation?, message }.`,
+      inputSchema: ApplyContractPatchShape,
+      annotations: TOOL_ANNOTATIONS.apply_contract_patch,
+    },
+    async (args) => toToolResult(() => engine.applyContractPatch(args))
+  );
+}
 
 async function main(): Promise<void> {
   const transport = new StdioServerTransport();

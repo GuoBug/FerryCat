@@ -13,6 +13,35 @@ export type TaskType =
   | 'implementation'
   | 'test_generation';
 
+export type WriteMode = 'direct' | 'proposal';
+
+export type FerryCatRole = 'full' | 'requester' | 'worker';
+
+export type RemediationAction =
+  | 'RESTORE_POINTERS_AND_VERIFY'
+  | 'FIX_SCHEMA_AND_RESUBMIT'
+  | 'FIX_PATCH_AND_RESUBMIT'
+  | 'REDISPATCH_WITH_FRESH_BASELINE'
+  | 'INSPECT_SALVAGED_RESULT'
+  | 'RESOLVE_PROPOSAL_CONFLICT'
+  | 'RENEW_OR_RELEASE'
+  | 'DO_NOT_RETRY';
+
+export interface RemediationEnvelope {
+  action: RemediationAction;
+  retryable: boolean;
+  hint: string;
+}
+
+export interface OverlappingContractWarning {
+  contract_id: string;
+  status: 'SUBMITTED' | 'CLAIMED';
+  target_agent: string;
+  task_type: TaskType;
+  write_mode: WriteMode;
+  overlapping_paths: string[];
+}
+
 export interface FilePointerInput {
   path: string;
   line_range?: [number, number];
@@ -72,6 +101,14 @@ export interface ContractRow {
   git_patch?: string | null;
   /** SHA-256 hex digest of git_patch when present (FC-202). */
   patch_sha256?: string | null;
+  /** Mutation delivery mode (ADR-0007): 'direct' (default, NULL in legacy rows) or 'proposal' (zero disk write by worker). */
+  write_mode?: WriteMode | null;
+  /** Worker-submitted unified git diff proposal when write_mode === 'proposal' (ADR-0007). */
+  proposed_patch?: string | null;
+  /** SHA-256 hex digest of proposed_patch when present (ADR-0007). */
+  proposed_patch_sha256?: string | null;
+  /** Epoch ms timestamp when proposed_patch was atomically applied via apply_contract_patch (ADR-0007). */
+  proposal_applied_at?: number | null;
 }
 
 export interface DispatchContractInput {
@@ -87,12 +124,15 @@ export interface DispatchContractInput {
   exec_ttl_sec?: number;
   /** Optional unified git diff patch snapshot (max 512KB) for cross-branch / disjoint workspace handoffs (FC-202). */
   git_patch?: string;
+  /** Mutation fulfillment mode for 'implementation' | 'test_generation': 'direct' (default) or 'proposal' (ADR-0007). */
+  write_mode?: WriteMode;
 }
 
 export interface DispatchContractResult {
   contract_id: string;
   status: 'SUBMITTED';
   created_at: number;
+  write_mode?: WriteMode;
   files: Array<{
     path: string;
     size: number;
@@ -104,6 +144,7 @@ export interface DispatchContractResult {
   }>;
   patch_sha256?: string;
   patch_bytes?: number;
+  overlapping_contracts?: OverlappingContractWarning[];
   warning?: string;
 }
 
@@ -120,6 +161,7 @@ export interface PollNextTaskResult {
     requester_agent: string;
     target_agent: string;
     task_type: TaskType;
+    write_mode: WriteMode;
     title: string;
     context_summary: string;
     workspace_root: string;
@@ -143,6 +185,7 @@ export interface PollNextTaskResult {
     reason: string;
     message: string;
   };
+  remediation?: RemediationEnvelope;
   message?: string;
 }
 
@@ -153,6 +196,8 @@ export interface FulfillContractInput {
   result_summary: string;
   structured_output?: Record<string, unknown>;
   artifacts_pointers?: ArtifactPointer[];
+  /** Unified diff patch (max 512KB) required when fulfilling a contract with write_mode === 'proposal' (ADR-0007). */
+  proposed_patch?: string;
 }
 
 export interface FulfillContractResult {
@@ -171,6 +216,9 @@ export interface FulfillContractResult {
   validation_errors?: string[];
   /** True when a mutation contract ('implementation' | 'test_generation') completed with 0 modified pointers and 0 added artifacts. */
   no_op?: boolean;
+  proposed_patch_sha256?: string;
+  proposed_patch_bytes?: number;
+  remediation?: RemediationEnvelope;
   message: string;
 }
 
@@ -195,6 +243,7 @@ export interface VerifyContractResult {
     reason: string;
     detail: string;
   }>;
+  remediation?: RemediationEnvelope;
   message: string;
 }
 
@@ -211,6 +260,7 @@ export interface ReleaseContractResult {
   status: 'SUBMITTED' | 'CLAIMED' | 'TIMED_OUT';
   release_count: number;
   max_releases: number;
+  remediation?: RemediationEnvelope;
   message: string;
 }
 
@@ -228,6 +278,7 @@ export interface ExtendTtlResult {
   expires_at?: number;
   extend_count: number;
   max_extends: number;
+  remediation?: RemediationEnvelope;
   message: string;
 }
 
@@ -242,6 +293,41 @@ export interface FailContractResult {
   ok: boolean;
   contract_id: string;
   status: 'FAILED' | 'TIMED_OUT';
+  remediation?: RemediationEnvelope;
+  message: string;
+}
+
+export interface ProposalDriftItem {
+  path: string;
+  reason: 'CONTENT_CHANGED' | 'FILE_MISSING' | 'TARGET_ALREADY_EXISTS' | 'SECURITY_REJECTED';
+  baseline_sha256: string | null;
+  current_sha256: string | null;
+  detail: string;
+}
+
+export interface ApplyContractPatchInput {
+  contract_id: string;
+  agent_id?: string;
+  dry_run?: boolean;
+}
+
+export interface ApplyContractPatchResult {
+  ok: boolean;
+  contract_id: string;
+  status:
+    | 'APPLIED'
+    | 'DRY_RUN_OK'
+    | 'ALREADY_APPLIED'
+    | 'PROPOSAL_CONFLICT'
+    | 'PRECONDITION_FAILED';
+  dry_run: boolean;
+  proposed_patch_sha256?: string;
+  proposal_applied_at?: number;
+  touched_files?: string[];
+  verified_sha256?: Record<string, string>;
+  drifted_files?: ProposalDriftItem[];
+  git_check_error?: string;
+  remediation?: RemediationEnvelope;
   message: string;
 }
 

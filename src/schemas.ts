@@ -144,6 +144,12 @@ export const DispatchContractShape = {
     .describe(
       'Optional unified git diff patch payload (max 512KB, FC-202) enabling self-contained cross-branch or disjoint workspace reviews without requiring identical on-disk working tree state.'
     ),
+  write_mode: z
+    .enum(['direct', 'proposal'])
+    .optional()
+    .describe(
+      'Mutation delivery mode for "implementation" | "test_generation" contracts (ADR-0007). Defaults to "direct" (worker edits pointer files in place per ADR-0006). Set "proposal" to forbid worker disk edits and require delivering a unified diff via proposed_patch for requester-controlled atomic apply.'
+    ),
 };
 
 export const PollNextTaskShape = {
@@ -199,6 +205,12 @@ export const FulfillContractShape = {
     .max(50)
     .optional()
     .describe('Optional pointers to new or modified artifact files created during task execution (max 50 files).'),
+  proposed_patch: z
+    .string()
+    .optional()
+    .describe(
+      `Unified git diff patch payload (max ${MAX_GIT_PATCH_BYTES} bytes / 512KB, ADR-0007) required when fulfilling a contract dispatched with write_mode="proposal". Do NOT modify pointer files on disk in proposal mode; submit all file edits and new files in this unified diff.`
+    ),
 };
 
 export const VerifyContractShape = {
@@ -331,7 +343,31 @@ export const InspectMeshStateShape = {
   include_patch: z
     .boolean()
     .optional()
-    .describe('When true, includes the raw git_patch string in each inspected contract (default: false to avoid large inline responses).'),
+    .describe(
+      'When true, includes the raw git_patch and proposed_patch strings in each inspected contract (default: false to avoid large inline responses).'
+    ),
+};
+
+export const ApplyContractPatchShape = {
+  contract_id: z
+    .string()
+    .min(1)
+    .max(128)
+    .describe(
+      'The COMPLETED contract ID carrying a worker-submitted proposed_patch (write_mode="proposal", ADR-0007).'
+    ),
+  agent_id: z
+    .string()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe('Optional caller agent identifier for audit attribution (defaults to AGENT_NAME env var).'),
+  dry_run: z
+    .boolean()
+    .optional()
+    .describe(
+      'When true, verifies the cryptographic baseline SHA-256 lock and runs `git apply --check` without modifying any workspace files or database state (default: false).'
+    ),
 };
 
 export const DispatchContractSchema = z.object(DispatchContractShape);
@@ -342,6 +378,7 @@ export const ReleaseContractSchema = z.object(ReleaseContractShape);
 export const ExtendTtlSchema = z.object(ExtendTtlShape);
 export const FailContractSchema = z.object(FailContractShape);
 export const InspectMeshStateSchema = z.object(InspectMeshStateShape);
+export const ApplyContractPatchSchema = z.object(ApplyContractPatchShape);
 
 export const WorkerCommandShape = {
   agent_id: z

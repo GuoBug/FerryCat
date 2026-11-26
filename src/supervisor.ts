@@ -31,6 +31,7 @@ export interface ContractPayload {
   claimed_at: number;
   exec_ttl_sec: number;
   claim_token?: string;
+  write_mode?: string;
 }
 
 export interface ExecSpec {
@@ -187,6 +188,7 @@ export function buildChildEnv(
   env.FERRYCAT_WORKSPACE_ROOT = contract.workspace_root;
   env.FERRYCAT_TARGET_AGENT = contract.target_agent;
   env.FERRYCAT_CLAIM_TOKEN = contract.claim_token ?? '';
+  env.FERRYCAT_WRITE_MODE = contract.write_mode ?? 'direct';
   return { env, dropped };
 }
 
@@ -640,6 +642,7 @@ export async function executeTaskAndFulfill(
         result_summary: boundedSummary,
         structured_output: structuredOutput,
         ...(delivery.artifacts_pointers ? { artifacts_pointers: delivery.artifacts_pointers } : {}),
+        ...(delivery.proposed_patch ? { proposed_patch: delivery.proposed_patch } : {}),
       });
 
       let fulfillRes = engine.fulfillContract(validatedFulfillInput);

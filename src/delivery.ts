@@ -39,6 +39,7 @@ export interface ParsedDelivery {
   result_summary?: string;
   structured_output?: Record<string, unknown>;
   artifacts_pointers?: Array<{ path: string; description: string }>;
+  proposed_patch?: string;
   warnings: string[];
 }
 
@@ -50,7 +51,12 @@ export interface RejectedDelivery {
 
 export type DeliveryParseResult = ParsedDelivery | RejectedDelivery;
 
-const ENVELOPE_ALLOWED_KEYS = new Set(['result_summary', 'structured_output', 'artifacts_pointers']);
+const ENVELOPE_ALLOWED_KEYS = new Set([
+  'result_summary',
+  'structured_output',
+  'artifacts_pointers',
+  'proposed_patch',
+]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -93,7 +99,7 @@ function validateEnvelope(outer: Record<string, unknown>, warnings: string[]): D
     );
   }
 
-  const { result_summary, structured_output, artifacts_pointers } = inner;
+  const { result_summary, structured_output, artifacts_pointers, proposed_patch } = inner;
 
   if (result_summary !== undefined && (typeof result_summary !== 'string' || result_summary.trim() === '')) {
     return reject('DELIVERY_MALFORMED', '"result_summary" must be a non-empty string when provided.');
@@ -101,10 +107,13 @@ function validateEnvelope(outer: Record<string, unknown>, warnings: string[]): D
   if (structured_output !== undefined && !isPlainObject(structured_output)) {
     return reject('DELIVERY_MALFORMED', '"structured_output" must be a JSON object when provided.');
   }
-  if (result_summary === undefined && structured_output === undefined) {
+  if (proposed_patch !== undefined && (typeof proposed_patch !== 'string' || proposed_patch.trim() === '')) {
+    return reject('DELIVERY_MALFORMED', '"proposed_patch" must be a non-empty string when provided.');
+  }
+  if (result_summary === undefined && structured_output === undefined && proposed_patch === undefined) {
     return reject(
       'DELIVERY_MALFORMED',
-      `"${DELIVERY_ENVELOPE_KEY}" must contain at least one of "result_summary" or "structured_output".`
+      `"${DELIVERY_ENVELOPE_KEY}" must contain at least one of "result_summary", "structured_output", or "proposed_patch".`
     );
   }
 
@@ -134,6 +143,7 @@ function validateEnvelope(outer: Record<string, unknown>, warnings: string[]): D
     result_summary: result_summary as string | undefined,
     structured_output: structured_output as Record<string, unknown> | undefined,
     artifacts_pointers: artifacts,
+    proposed_patch: proposed_patch as string | undefined,
     warnings,
   };
 }
