@@ -8,6 +8,7 @@ import {
   assertSafeGitPatch,
   assertSafePointerPath,
   assertSafeProposalPatch,
+  canonicalPointerKey,
   computeFingerprints,
   computeFullFileSha256,
   normalizeRelPointerPath,
@@ -18,7 +19,7 @@ import {
   verifyFingerprintsWithRetry,
 } from './fingerprint.js';
 import { validateContractOutput } from './schema-validator.js';
-import { MAX_JSON_PAYLOAD_BYTES, validateJsonPayload } from './schemas.js';
+import { MAX_GIT_PATCH_BYTES, MAX_JSON_PAYLOAD_BYTES, validateJsonPayload } from './schemas.js';
 import type {
   AcquireDaemonLeaseInput,
   AcquireDaemonLeaseResult,
@@ -111,13 +112,13 @@ export function classifyThrownErrorRemediation(err: unknown): RemediationEnvelop
     };
   }
   if (
-    /NOT_A_UNIFIED_DIFF|EMPTY_PATCH_HUNKS|EMPTY_PATCH_CONTENT|PATCH_DOES_NOT_COVER_POINTERS|MALFORMED_HUNK_HEADER|UNDECLARED_PATCH_TARGET/i.test(
+    /NOT_A_UNIFIED_DIFF|EMPTY_PATCH_HUNKS|EMPTY_PATCH_CONTENT|PATCH_DOES_NOT_COVER_POINTERS|MALFORMED_HUNK_HEADER|MALFORMED_PATCH_HEADER|INVALID_PATCH_PREFIX|INCONSISTENT_PATCH_HEADERS|BINARY_PATCH_UNSUPPORTED|UNDECLARED_PATCH_TARGET|git_patch must be a non-empty|git_patch size .* exceeds/i.test(
       message
     )
   ) {
     return {
       action: 'FIX_PATCH_AND_RESUBMIT',
-      retryable: false,
+      retryable: true,
       hint: message,
     };
   }
@@ -126,6 +127,134 @@ export function classifyThrownErrorRemediation(err: unknown): RemediationEnvelop
     retryable: false,
     hint: message,
   };
+}
+
+function buildBoundedSalvageJson(
+  input: FulfillContractInput,
+  nowMs: number,
+  extra: Record<string, unknown>
+): string {
+  let boundedProposedPatch: string | undefined;
+  let proposedPatchTruncated = false;
+
+  if (typeof input.proposed_patch === 'string') {
+    const rawBuf = Buffer.from(input.proposed_patch, 'utf8');
+    if (rawBuf.byteLength > MAX_GIT_PATCH_BYTES) {
+      boundedProposedPatch = rawBuf.subarray(0, MAX_GIT_PATCH_BYTES).toString('utf8');
+      proposedPatchTruncated = true;
+    } else {
+      boundedProposedPatch = input.proposed_patch;
+    }
+  }
+
+  return JSON.stringify({
+    result_summary: input.result_summary,
+    structured_output: input.structured_output ?? null,
+    artifacts_pointers: input.artifacts_pointers ?? null,
+    ...(boundedProposedPatch !== undefined
+      ? {
+          proposed_patch: boundedProposedPatch,
+          ...(proposedPatchTruncated ? { proposed_patch_truncated: true } : {}),
+        }
+      : {}),
+    ...extra,
+    salvaged_at: nowMs,
+  });
+}
+
+function buildSanitizedGitApplyEnv(resolvedWorkspace: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const stripKeys = new Set([
+    'git_dir',
+    'git_work_tree',
+    'git_index_file',
+    'git_object_directory',
+    'git_alternate_object_directories',
+    'git_common_dir',
+    'git_prefix',
+  ]);
+  for (const key of Object.keys(env)) {
+    if (stripKeys.has(key.toLowerCase())) {
+      delete env[key];
+    }
+  }
+
+  const baseCandidates = new Set<string>([resolvedWorkspace]);
+  try {
+    baseCandidates.add(fs.realpathSync(resolvedWorkspace));
+  } catch {
+    // ignore if workspace cannot be resolved
+  }
+  try {
+    if (typeof fs.realpathSync.native === 'function') {
+      baseCandidates.add(fs.realpathSync.native(resolvedWorkspace));
+    }
+  } catch {
+    // ignore native realpath errors
+  }
+
+  const ceilingSet = new Set<string>();
+  const addWithDriveCaseVariants = (dirPath: string): void => {
+    if (!dirPath) return;
+    ceilingSet.add(dirPath);
+    if (process.platform === 'win32' && /^[a-zA-Z]:/.test(dirPath)) {
+      const upper = dirPath[0].toUpperCase() + dirPath.slice(1);
+      const lower = dirPath[0].toLowerCase() + dirPath.slice(1);
+      ceilingSet.add(upper);
+      ceilingSet.add(lower);
+      ceilingSet.add(upper.replace(/\\/g, '/'));
+      ceilingSet.add(lower.replace(/\\/g, '/'));
+    }
+  };
+
+  // In Git's longest_ancestor_length(), GIT_CEILING_DIRECTORIES matches proper ancestors of cwd.
+  // Include dirname(workspace) (and workspace itself) so git never climbs into parent repositories.
+  for (const cand of baseCandidates) {
+    addWithDriveCaseVariants(cand);
+    addWithDriveCaseVariants(path.dirname(cand));
+  }
+
+  if (env.GIT_CEILING_DIRECTORIES) {
+    for (const existing of env.GIT_CEILING_DIRECTORIES.split(path.delimiter)) {
+      if (existing.trim()) {
+        ceilingSet.add(existing.trim());
+      }
+    }
+  }
+
+  env.GIT_CEILING_DIRECTORIES = Array.from(ceilingSet).join(path.delimiter);
+  return env;
+}
+
+function parseGitApplyNumstatPaths(stdout: string): string[] {
+  const paths: string[] = [];
+  const tokens = stdout.split('\0');
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (!tok) {
+      i += 1;
+      continue;
+    }
+    const firstTab = tok.indexOf('\t');
+    const secondTab = firstTab >= 0 ? tok.indexOf('\t', firstTab + 1) : -1;
+    if (secondTab >= 0) {
+      const inlinePath = tok.slice(secondTab + 1);
+      if (inlinePath.length > 0) {
+        paths.push(inlinePath);
+        i += 1;
+      } else {
+        const prePath = tokens[i + 1] ?? '';
+        const postPath = tokens[i + 2] ?? '';
+        if (prePath) paths.push(prePath);
+        if (postPath) paths.push(postPath);
+        i += 3;
+      }
+    } else {
+      i += 1;
+    }
+  }
+  return paths;
 }
 
 export function expandTilde(filePath: string): string {
@@ -837,13 +966,19 @@ export class FerryCatEngine {
 
       if (nextStrike <= MAX_TOCTOU_STRIKES) {
         // ADR-0004 Soft-Failure Buffering: keep CLAIMED and renew window once so holder can restore files
-        this.db
+        const s1Res = this.db
           .prepare(
             `UPDATE contracts
              SET toctou_strike = ?, claimed_at = ?
-             WHERE id = ? AND status = 'CLAIMED'`
+             WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND COALESCE(claim_token, '') = ?`
           )
-          .run(nextStrike, nowMs, row.id);
+          .run(nextStrike, nowMs, row.id, row.target_agent, row.claim_token ?? '');
+
+        if (Number(s1Res.changes) !== 1) {
+          throw new Error(
+            `Concurrent state change detected: contract "${row.id}" is no longer owned by this lease in 'CLAIMED' state.`
+          );
+        }
 
         const rescueGuidance = isProposalMode
           ? `Contract "${row.id}" uses write_mode="proposal" which forbids direct workspace edits. Restore/stash modified pointer files (e.g., "git checkout -- <file>" or "git stash"), confirm via verify_contract, and re-submit fulfill_contract with your unified diff in proposed_patch.`
@@ -870,16 +1005,11 @@ export class FerryCatEngine {
       }
 
       // Exceeded MAX_TOCTOU_STRIKES: transition to terminal POINTER_STALE, preserving submitted output in salvaged_result_json
-      const salvagedJson = JSON.stringify({
-        result_summary: input.result_summary,
-        structured_output: input.structured_output ?? null,
-        artifacts_pointers: input.artifacts_pointers ?? null,
-        ...(input.proposed_patch ? { proposed_patch: input.proposed_patch } : {}),
-        salvaged_at: nowMs,
+      const salvagedJson = buildBoundedSalvageJson(input, nowMs, {
         dirty_files: toctouCheck.dirtyFiles,
       });
 
-      this.db
+      const s2Res = this.db
         .prepare(
           `UPDATE contracts
            SET status = 'POINTER_STALE',
@@ -887,9 +1017,15 @@ export class FerryCatEngine {
                error_reason = ?,
                salvaged_result_json = ?,
                completed_at = ?
-           WHERE id = ? AND status = 'CLAIMED'`
+           WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND COALESCE(claim_token, '') = ?`
         )
-        .run(nextStrike, toctouReason, salvagedJson, nowMs, row.id);
+        .run(nextStrike, toctouReason, salvagedJson, nowMs, row.id, row.target_agent, row.claim_token ?? '');
+
+      if (Number(s2Res.changes) !== 1) {
+        throw new Error(
+          `Concurrent state change detected: contract "${row.id}" is no longer owned by this lease in 'CLAIMED' state.`
+        );
+      }
 
       return {
         ok: false,
@@ -932,11 +1068,19 @@ export class FerryCatEngine {
         const patchErrMsg = patchErr instanceof Error ? patchErr.message : String(patchErr);
         const nextRetryCount = row.retry_count + 1;
         if (nextRetryCount <= row.max_retries) {
-          this.db
+          const patchRetryRes = this.db
             .prepare(
-              `UPDATE contracts SET retry_count = ?, claimed_at = ? WHERE id = ? AND status = 'CLAIMED'`
+              `UPDATE contracts
+               SET retry_count = ?, claimed_at = ?
+               WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND COALESCE(claim_token, '') = ?`
             )
-            .run(nextRetryCount, nowMs, row.id);
+            .run(nextRetryCount, nowMs, row.id, row.target_agent, row.claim_token ?? '');
+
+          if (Number(patchRetryRes.changes) !== 1) {
+            throw new Error(
+              `Concurrent state change detected: contract "${row.id}" is no longer owned by this lease in 'CLAIMED' state.`
+            );
+          }
 
           return {
             ok: false,
@@ -954,16 +1098,11 @@ export class FerryCatEngine {
           };
         }
 
-        const salvagedJson = JSON.stringify({
-          result_summary: input.result_summary,
-          structured_output: input.structured_output ?? null,
-          artifacts_pointers: input.artifacts_pointers ?? null,
-          proposed_patch: input.proposed_patch ?? null,
-          salvaged_at: nowMs,
+        const salvagedJson = buildBoundedSalvageJson(input, nowMs, {
           patch_validation_error: patchErrMsg,
         });
         const errSummary = `Proposal patch validation failed after ${row.max_retries} retries: ${patchErrMsg}`;
-        this.db
+        const patchFailRes = this.db
           .prepare(
             `UPDATE contracts
              SET status = 'VALIDATION_FAILED',
@@ -971,9 +1110,15 @@ export class FerryCatEngine {
                  error_reason = ?,
                  salvaged_result_json = ?,
                  completed_at = ?
-             WHERE id = ? AND status = 'CLAIMED'`
+             WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND COALESCE(claim_token, '') = ?`
           )
-          .run(nextRetryCount, errSummary, salvagedJson, nowMs, row.id);
+          .run(nextRetryCount, errSummary, salvagedJson, nowMs, row.id, row.target_agent, row.claim_token ?? '');
+
+        if (Number(patchFailRes.changes) !== 1) {
+          throw new Error(
+            `Concurrent state change detected: contract "${row.id}" is no longer owned by this lease in 'CLAIMED' state.`
+          );
+        }
 
         return {
           ok: false,
@@ -1012,7 +1157,7 @@ export class FerryCatEngine {
       verifiedShaMap.__unverified_pointers__ = toctouCheck.dirtyFiles.map((d) => d.path).join(',');
     } else {
       verifiedShaMap = Object.fromEntries(fingerprints.map((fp) => [fp.path, fp.sha256]));
-      if (row.patch_sha256) {
+      if (!isMutationTask && row.patch_sha256) {
         verifiedShaMap.__patch_mode__ = 'ATTACHED';
         verifiedShaMap.__git_patch_sha256__ = row.patch_sha256;
         verifiedShaMap.__verified_on_disk__ = 'YES';
@@ -1030,11 +1175,19 @@ export class FerryCatEngine {
 
         if (nextRetryCount <= row.max_retries) {
           // A rejected submission renews the execution window so the fix attempt is not starved by TTL
-          this.db
+          const schRetryRes = this.db
             .prepare(
-              `UPDATE contracts SET retry_count = ?, claimed_at = ? WHERE id = ? AND status = 'CLAIMED'`
+              `UPDATE contracts
+               SET retry_count = ?, claimed_at = ?
+               WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND COALESCE(claim_token, '') = ?`
             )
-            .run(nextRetryCount, nowMs, row.id);
+            .run(nextRetryCount, nowMs, row.id, row.target_agent, row.claim_token ?? '');
+
+          if (Number(schRetryRes.changes) !== 1) {
+            throw new Error(
+              `Concurrent state change detected: contract "${row.id}" is no longer owned by this lease in 'CLAIMED' state.`
+            );
+          }
 
           return {
             ok: false,
@@ -1052,16 +1205,26 @@ export class FerryCatEngine {
           };
         } else {
           const errSummary = `Schema validation failed after ${row.max_retries} retries: ${validation.errors.join('; ')}`;
-          this.db
+          const salvagedJson = buildBoundedSalvageJson(input, nowMs, {
+            validation_errors: validation.errors,
+          });
+          const schFailRes = this.db
             .prepare(
               `UPDATE contracts
                SET status = 'VALIDATION_FAILED',
                    retry_count = ?,
                    error_reason = ?,
+                   salvaged_result_json = ?,
                    completed_at = ?
-               WHERE id = ? AND status = 'CLAIMED'`
+               WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND COALESCE(claim_token, '') = ?`
             )
-            .run(nextRetryCount, errSummary, nowMs, row.id);
+            .run(nextRetryCount, errSummary, salvagedJson, nowMs, row.id, row.target_agent, row.claim_token ?? '');
+
+          if (Number(schFailRes.changes) !== 1) {
+            throw new Error(
+              `Concurrent state change detected: contract "${row.id}" is no longer owned by this lease in 'CLAIMED' state.`
+            );
+          }
 
           return {
             ok: false,
@@ -1093,7 +1256,7 @@ export class FerryCatEngine {
              proposed_patch = ?,
              proposed_patch_sha256 = ?,
              completed_at = ?
-         WHERE id = ? AND status = 'CLAIMED'`
+         WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND COALESCE(claim_token, '') = ?`
       )
       .run(
         input.result_summary,
@@ -1103,7 +1266,9 @@ export class FerryCatEngine {
         isProposalMode ? (input.proposed_patch ?? null) : null,
         proposalPatchInfo ? proposalPatchInfo.sha256 : null,
         nowMs,
-        row.id
+        row.id,
+        row.target_agent,
+        row.claim_token ?? ''
       );
 
     if (Number(completeRes.changes) !== 1) {
@@ -1201,11 +1366,18 @@ export class FerryCatEngine {
     if (row.claimed_at === null || nowMs <= row.claimed_at + row.exec_ttl_sec * 1000) {
       return false;
     }
-    this.db
+    const upd = this.db
       .prepare(
-        `UPDATE contracts SET status = 'TIMED_OUT', error_reason = ? WHERE id = ? AND status = 'CLAIMED'`
+        `UPDATE contracts
+         SET status = 'TIMED_OUT', error_reason = ?
+         WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND COALESCE(claim_token, '') = ? AND claimed_at = ?`
       )
-      .run(errorReason, row.id);
+      .run(errorReason, row.id, row.target_agent, row.claim_token ?? '', row.claimed_at);
+    if (Number(upd.changes) !== 1) {
+      throw new Error(
+        `Concurrent state change detected: contract "${row.id}" is no longer owned by this lease in 'CLAIMED' state.`
+      );
+    }
     return true;
   }
 
@@ -1254,11 +1426,18 @@ export class FerryCatEngine {
 
     const lifetimeDeadline = this.getLifetimeDeadline(row);
     if (nowMs >= lifetimeDeadline) {
-      this.db
+      const capRes = this.db
         .prepare(
-          `UPDATE contracts SET status = 'TIMED_OUT', error_reason = 'LIFETIME_DEADLINE_EXPIRED' WHERE id = ? AND status = 'CLAIMED'`
+          `UPDATE contracts
+           SET status = 'TIMED_OUT', error_reason = 'LIFETIME_DEADLINE_EXPIRED'
+           WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND COALESCE(claim_token, '') = ?`
         )
-        .run(row.id);
+        .run(row.id, row.target_agent, row.claim_token ?? '');
+      if (Number(capRes.changes) !== 1) {
+        throw new Error(
+          `Concurrent state change detected: contract "${row.id}" is no longer owned by this lease in 'CLAIMED' state.`
+        );
+      }
       return {
         ok: false,
         contract_id: row.id,
@@ -1307,9 +1486,9 @@ export class FerryCatEngine {
              toctou_strike = 0,
              release_count = release_count + 1,
              error_reason = ?
-         WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND release_count = ?`
+         WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND release_count = ? AND COALESCE(claim_token, '') = ?`
       )
-      .run(nowMs, errorReason, row.id, agentId, row.release_count);
+      .run(nowMs, errorReason, row.id, agentId, row.release_count, row.claim_token ?? '');
 
     if (Number(res.changes) !== 1) {
       throw new Error(
@@ -1420,9 +1599,9 @@ export class FerryCatEngine {
       .prepare(
         `UPDATE contracts
          SET claimed_at = ?, extend_count = extend_count + 1
-         WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND extend_count = ?`
+         WHERE id = ? AND status = 'CLAIMED' AND target_agent = ? AND extend_count = ? AND COALESCE(claim_token, '') = ?`
       )
-      .run(nowMs, row.id, agentId, row.extend_count);
+      .run(nowMs, row.id, agentId, row.extend_count, row.claim_token ?? '');
 
     if (Number(res.changes) !== 1) {
       throw new Error(
@@ -1452,6 +1631,7 @@ export class FerryCatEngine {
   public getLeaseSnapshot(contractId: string): {
     status: string;
     task_type: string;
+    write_mode: string | null;
     claim_token: string | null;
     claimed_at: number | null;
     exec_ttl_sec: number;
@@ -1459,12 +1639,13 @@ export class FerryCatEngine {
   } | null {
     const row = this.db
       .prepare(
-        `SELECT status, task_type, claim_token, claimed_at, exec_ttl_sec, extend_count FROM contracts WHERE id = ?`
+        `SELECT status, task_type, write_mode, claim_token, claimed_at, exec_ttl_sec, extend_count FROM contracts WHERE id = ?`
       )
       .get(contractId) as
       | {
           status: string;
           task_type: string;
+          write_mode: string | null;
           claim_token: string | null;
           claimed_at: number | null;
           exec_ttl_sec: number;
@@ -1634,6 +1815,144 @@ export class FerryCatEngine {
     }
 
     if (row.status === 'COMPLETED' && isMutationTask) {
+      const isUnappliedProposal =
+        writeMode === 'proposal' &&
+        (row.proposal_applied_at === null || row.proposal_applied_at === undefined);
+
+      if (isUnappliedProposal) {
+        if (!row.proposed_patch) {
+          return {
+            ok: true,
+            valid: false,
+            contract_id: row.id,
+            status: row.status,
+            fulfillable: false,
+            target_agent: row.target_agent,
+            toctou_strike: toctouStrike,
+            max_toctou_strikes: MAX_TOCTOU_STRIKES,
+            dirty_files: [],
+            remediation: {
+              action: 'DO_NOT_RETRY',
+              retryable: false,
+              hint: 'Completed proposal contract is missing proposed_patch.',
+            },
+            message: `Completed proposal contract "${row.id}" has no recorded proposed_patch.${holderNote}`,
+          };
+        }
+
+        let propInfo: ReturnType<typeof assertSafeProposalPatch>;
+        try {
+          propInfo = assertSafeProposalPatch(row.workspace_root, row.proposed_patch, fingerprints);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            ok: true,
+            valid: false,
+            contract_id: row.id,
+            status: row.status,
+            fulfillable: false,
+            target_agent: row.target_agent,
+            toctou_strike: toctouStrike,
+            max_toctou_strikes: MAX_TOCTOU_STRIKES,
+            dirty_files: [{ path: '(proposed_patch)', reason: 'SECURITY_REJECTED', detail: msg }],
+            remediation: { action: 'DO_NOT_RETRY', retryable: false, hint: msg },
+            message: `Unapplied proposal contract "${row.id}" failed patch safety check: ${msg}${holderNote}`,
+          };
+        }
+
+        const ptrMap = new Map<string, FileFingerprint>();
+        for (const fp of fingerprints) {
+          ptrMap.set(canonicalPointerKey(fp.path), fp);
+        }
+        const preApplyDirty: Array<{ path: string; reason: string; detail: string }> = [];
+
+        for (const modPath of propInfo.modifiedExistingPaths) {
+          const fp = ptrMap.get(canonicalPointerKey(modPath));
+          try {
+            const absMod = assertSafePointerPath(row.workspace_root, fp ? fp.path : modPath);
+            if (!fs.existsSync(absMod) || !fs.statSync(absMod).isFile()) {
+              preApplyDirty.push({
+                path: modPath,
+                reason: 'FILE_MISSING',
+                detail: `Baseline file "${modPath}" is missing on disk prior to apply_contract_patch.`,
+              });
+            } else {
+              const currSha = computeFullFileSha256(fs.readFileSync(absMod));
+              if (!fp || currSha !== fp.sha256) {
+                preApplyDirty.push({
+                  path: modPath,
+                  reason: 'CONTENT_CHANGED',
+                  detail: `Baseline SHA-256 drifted for "${modPath}" before proposal application.`,
+                });
+              }
+            }
+          } catch (secErr) {
+            preApplyDirty.push({
+              path: modPath,
+              reason: 'SECURITY_REJECTED',
+              detail: secErr instanceof Error ? secErr.message : String(secErr),
+            });
+          }
+        }
+
+        for (const createdPath of propInfo.createdPaths) {
+          try {
+            const absNew = assertSafePointerPath(row.workspace_root, createdPath);
+            if (fs.existsSync(absNew)) {
+              preApplyDirty.push({
+                path: createdPath,
+                reason: 'CONTENT_CHANGED',
+                detail: `Proposed new file "${createdPath}" already exists on disk before apply_contract_patch.`,
+              });
+            }
+          } catch (secErr) {
+            preApplyDirty.push({
+              path: createdPath,
+              reason: 'SECURITY_REJECTED',
+              detail: secErr instanceof Error ? secErr.message : String(secErr),
+            });
+          }
+        }
+
+        if (preApplyDirty.length === 0) {
+          return {
+            ok: true,
+            valid: true,
+            contract_id: row.id,
+            status: row.status,
+            fulfillable: false,
+            target_agent: row.target_agent,
+            toctou_strike: toctouStrike,
+            max_toctou_strikes: MAX_TOCTOU_STRIKES,
+            dirty_files: [],
+            remediation: {
+              action: 'DO_NOT_RETRY',
+              retryable: false,
+              hint: 'Contract is COMPLETED with an unapplied proposal; call apply_contract_patch (requester) rather than fulfill_contract.',
+            },
+            message: `Proposal contract "${row.id}" (${row.task_type}) is COMPLETED (unapplied): baseline SHA-256 lock is intact across ${propInfo.touchedPaths.length} target file(s). Ready for apply_contract_patch.${holderNote}`,
+          };
+        }
+
+        return {
+          ok: true,
+          valid: false,
+          contract_id: row.id,
+          status: row.status,
+          fulfillable: false,
+          target_agent: row.target_agent,
+          toctou_strike: toctouStrike,
+          max_toctou_strikes: MAX_TOCTOU_STRIKES,
+          dirty_files: preApplyDirty,
+          remediation: {
+            action: 'RESOLVE_PROPOSAL_CONFLICT',
+            retryable: false,
+            hint: 'Workspace baseline drifted before proposal patch application; restore baseline files or re-dispatch a fresh proposal contract.',
+          },
+          message: `Pre-apply baseline conflict detected in ${preApplyDirty.length} file(s) [${preApplyDirty.map((d) => d.path).join(', ')}] for unapplied proposal contract "${row.id}".${holderNote}`,
+        };
+      }
+
       if (!row.verified_sha256_json) {
         return {
           ok: true,
@@ -1655,8 +1974,46 @@ export class FerryCatEngine {
       }
       const committedShaMap = JSON.parse(row.verified_sha256_json) as Record<string, string>;
       const postCheck = verifyCommittedMutationSnapshot(row.workspace_root, committedShaMap);
-      const deliveredCount = Object.keys(committedShaMap).length;
-      if (postCheck.valid) {
+      const combinedDirty: Array<{ path: string; reason: string; detail: string }> = [
+        ...postCheck.dirtyFiles,
+      ];
+      let deletedCount = 0;
+
+      if (writeMode === 'proposal' && row.proposed_patch) {
+        try {
+          const appliedInfo = assertSafeProposalPatch(
+            row.workspace_root,
+            row.proposed_patch,
+            fingerprints
+          );
+          deletedCount = appliedInfo.deletedPaths.length;
+          for (const delPath of appliedInfo.deletedPaths) {
+            const absDel = assertSafePointerPath(row.workspace_root, delPath);
+            if (fs.existsSync(absDel)) {
+              combinedDirty.push({
+                path: delPath,
+                reason: 'CONTENT_CHANGED',
+                detail: `Deleted file "${delPath}" reappeared on disk after proposal patch application.`,
+              });
+            }
+          }
+        } catch (err) {
+          combinedDirty.push({
+            path: '(proposed_patch)',
+            reason: 'SECURITY_REJECTED',
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      const deliveredCount = Object.keys(committedShaMap).filter(
+        (k) => !(k.startsWith('__') && k.endsWith('__'))
+      ).length;
+      if (combinedDirty.length === 0) {
+        const countLabel =
+          deliveredCount === 0 && deletedCount > 0
+            ? `All ${deletedCount} deleted file(s)`
+            : `All ${deliveredCount} delivered file(s)`;
         return {
           ok: true,
           valid: true,
@@ -1670,16 +2027,13 @@ export class FerryCatEngine {
           remediation: {
             action: 'DO_NOT_RETRY',
             retryable: false,
-            hint:
-              writeMode === 'proposal' && row.proposal_applied_at === null
-                ? 'Contract is COMPLETED with an unapplied proposal; call apply_contract_patch (requester) rather than fulfill_contract.'
-                : 'Contract is already COMPLETED and cannot be fulfilled again.',
+            hint: 'Contract is already COMPLETED and cannot be fulfilled again.',
           },
-          message: `All ${deliveredCount} delivered file(s) for completed mutation contract "${row.id}" (${row.task_type}) match the committed post-mutation verified_sha256 snapshot.${holderNote}`,
+          message: `${countLabel} for completed mutation contract "${row.id}" (${row.task_type}) match the committed post-mutation verified_sha256 snapshot.${holderNote}`,
         };
       }
 
-      const driftedPaths = postCheck.dirtyFiles.map((d) => d.path).join(', ');
+      const driftedPaths = combinedDirty.map((d) => d.path).join(', ');
       return {
         ok: true,
         valid: false,
@@ -1689,19 +2043,13 @@ export class FerryCatEngine {
         target_agent: row.target_agent,
         toctou_strike: toctouStrike,
         max_toctou_strikes: MAX_TOCTOU_STRIKES,
-        dirty_files: postCheck.dirtyFiles,
+        dirty_files: combinedDirty,
         remediation: {
-          action:
-            writeMode === 'proposal' && row.proposal_applied_at === null
-              ? 'RESOLVE_PROPOSAL_CONFLICT'
-              : 'REDISPATCH_WITH_FRESH_BASELINE',
+          action: 'REDISPATCH_WITH_FRESH_BASELINE',
           retryable: false,
-          hint:
-            writeMode === 'proposal' && row.proposal_applied_at === null
-              ? 'Workspace baseline drifted before proposal patch application; restore baseline files or re-dispatch a fresh proposal contract.'
-              : 'Delivered files drifted on disk after contract completion; restore files or re-dispatch a fresh contract.',
+          hint: 'Delivered files drifted on disk after contract completion; restore files or re-dispatch a fresh contract.',
         },
-        message: `Post-completion drift detected in ${postCheck.dirtyFiles.length} delivered file(s) [${driftedPaths}] for completed mutation contract "${row.id}" against committed verified_sha256.${holderNote}`,
+        message: `Post-completion drift detected in ${combinedDirty.length} delivered file(s) [${driftedPaths}] for completed mutation contract "${row.id}" against committed verified_sha256.${holderNote}`,
       };
     }
 
@@ -1738,7 +2086,9 @@ export class FerryCatEngine {
           : {}),
         message: fulfillable
           ? `All ${fingerprints.length} pointer file(s) for contract "${row.id}" match the dispatched SHA-256 baseline. Safe to fulfill.${holderNote}`
-          : `All ${fingerprints.length} pointer file(s) for contract "${row.id}" match the baseline, but contract status is '${row.status}' and it can no longer be fulfilled. Ask the requester to re-dispatch with fresh fingerprints.${holderNote}`,
+          : row.status === 'SUBMITTED'
+            ? `All ${fingerprints.length} pointer file(s) for contract "${row.id}" match the baseline, but contract status is 'SUBMITTED' (not yet claimed). Claim it via poll_next_task before calling fulfill_contract.${holderNote}`
+            : `All ${fingerprints.length} pointer file(s) for contract "${row.id}" match the baseline, but contract status is '${row.status}' and it can no longer be fulfilled. Ask the requester to re-dispatch with fresh fingerprints.${holderNote}`,
       };
     }
 
@@ -1818,7 +2168,7 @@ export class FerryCatEngine {
     nowMs: number = Date.now()
   ): ApplyContractPatchResult {
     const dryRun = Boolean(input.dry_run);
-    const row = this.db
+    let row = this.db
       .prepare(`SELECT * FROM contracts WHERE id = ?`)
       .get(input.contract_id) as unknown as ContractRow | undefined;
 
@@ -1826,16 +2176,26 @@ export class FerryCatEngine {
       throw new Error(`Contract "${input.contract_id}" not found.`);
     }
 
+    const callerIdentity = (input.agent_id ?? this.defaultAgentName ?? '').trim();
+    if (callerIdentity && callerIdentity !== row.requester_agent) {
+      throw new Error(
+        `Permission denied: proposal patch for contract "${row.id}" can only be applied by requester "${row.requester_agent}", but was attempted by "${callerIdentity}".`
+      );
+    }
+
     if (row.status !== 'COMPLETED') {
+      const isActiveStatus = row.status === 'SUBMITTED' || row.status === 'CLAIMED';
       return {
         ok: false,
         contract_id: row.id,
         status: 'PRECONDITION_FAILED',
         dry_run: dryRun,
         remediation: {
-          action: 'DO_NOT_RETRY',
+          action: isActiveStatus ? 'DO_NOT_RETRY' : 'REDISPATCH_WITH_FRESH_BASELINE',
           retryable: false,
-          hint: `Wait until contract "${row.id}" reaches status 'COMPLETED' before applying its proposal patch (current status: '${row.status}').`,
+          hint: isActiveStatus
+            ? `Wait until contract "${row.id}" reaches status 'COMPLETED' before applying its proposal patch (current status: '${row.status}').`
+            : `Contract "${row.id}" is in terminal '${row.status}' state without a completed proposal; re-dispatch if needed.`,
         },
         message: `Cannot apply proposal patch for contract "${row.id}": expected status 'COMPLETED', got '${row.status}'.`,
       };
@@ -1877,299 +2237,446 @@ export class FerryCatEngine {
       };
     }
 
-    const fingerprints = JSON.parse(row.pointers_json) as FileFingerprint[];
-    let patchInfo: ReturnType<typeof assertSafeProposalPatch>;
+    const applyLockId = `apply:${row.id}`;
+    const applyOwnerToken = `apply_${crypto.randomUUID()}`;
+    if (!dryRun) {
+      const lockRes = this.acquireDaemonLease({
+        lock_id: applyLockId,
+        owner_token: applyOwnerToken,
+        ttl_sec: 30,
+      });
+      if (!lockRes.ok) {
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'ALREADY_APPLIED',
+          dry_run: false,
+          remediation: {
+            action: 'DO_NOT_RETRY',
+            retryable: false,
+            hint: 'Another process is concurrently applying this contract proposal patch.',
+          },
+          message: `Concurrent apply_contract_patch in progress for contract "${row.id}".`,
+        };
+      }
+    }
+
     try {
-      patchInfo = assertSafeProposalPatch(row.workspace_root, row.proposed_patch, fingerprints);
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        contract_id: row.id,
-        status: 'PRECONDITION_FAILED',
-        dry_run: dryRun,
-        remediation: {
-          action: 'DO_NOT_RETRY',
-          retryable: false,
-          hint: errMsg,
-        },
-        message: `Stored proposed_patch for contract "${row.id}" failed safety verification: ${errMsg}`,
-      };
-    }
+      if (!dryRun) {
+        const refreshed = this.db
+          .prepare(`SELECT * FROM contracts WHERE id = ?`)
+          .get(row.id) as unknown as ContractRow | undefined;
+        if (refreshed) {
+          row = refreshed;
+        }
+        if (row.proposal_applied_at !== null && row.proposal_applied_at !== undefined) {
+          return {
+            ok: false,
+            contract_id: row.id,
+            status: 'ALREADY_APPLIED',
+            dry_run: false,
+            proposed_patch_sha256: row.proposed_patch_sha256 ?? undefined,
+            proposal_applied_at: row.proposal_applied_at,
+            verified_sha256: row.verified_sha256_json
+              ? (JSON.parse(row.verified_sha256_json) as Record<string, string>)
+              : undefined,
+            remediation: {
+              action: 'DO_NOT_RETRY',
+              retryable: false,
+              hint: 'Proposed patch has already been applied to workspace_root; duplicate application is refused to prevent double-patching.',
+            },
+            message: `Proposal patch for contract "${row.id}" was already applied at ${new Date(row.proposal_applied_at).toISOString()}.`,
+          };
+        }
+      }
 
-    if (row.proposed_patch_sha256 && patchInfo.sha256 !== row.proposed_patch_sha256) {
-      return {
-        ok: false,
-        contract_id: row.id,
-        status: 'PRECONDITION_FAILED',
-        dry_run: dryRun,
-        remediation: {
-          action: 'DO_NOT_RETRY',
-          retryable: false,
-          hint: 'Stored proposed_patch_sha256 does not match recomputed SHA-256; refuse corrupted patch.',
-        },
-        message: `Integrity check failed for contract "${row.id}": stored proposed_patch_sha256 (${row.proposed_patch_sha256.slice(0, 16)}...) != recomputed (${patchInfo.sha256.slice(0, 16)}...).`,
-      };
-    }
-
-    // Gate 2: Cryptographic Baseline Drift Lock
-    const pointerMap = new Map<string, FileFingerprint>();
-    for (const fp of fingerprints) {
-      pointerMap.set(normalizeRelPointerPath(fp.path), fp);
-    }
-
-    const driftedFiles: ProposalDriftItem[] = [];
-    for (const modPath of patchInfo.modifiedExistingPaths) {
-      const fp = pointerMap.get(normalizeRelPointerPath(modPath));
-      let absPath: string;
+      const proposedPatchText = row.proposed_patch!;
+      const fingerprints = JSON.parse(row.pointers_json) as FileFingerprint[];
+      let patchInfo: ReturnType<typeof assertSafeProposalPatch>;
       try {
-        absPath = assertSafePointerPath(row.workspace_root, fp ? fp.path : modPath);
-      } catch (secErr) {
-        driftedFiles.push({
-          path: modPath,
-          reason: 'SECURITY_REJECTED',
-          baseline_sha256: fp?.sha256 ?? null,
-          current_sha256: null,
-          detail: secErr instanceof Error ? secErr.message : String(secErr),
-        });
-        continue;
+        patchInfo = assertSafeProposalPatch(row.workspace_root, proposedPatchText, fingerprints);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'PRECONDITION_FAILED',
+          dry_run: dryRun,
+          remediation: {
+            action: 'DO_NOT_RETRY',
+            retryable: false,
+            hint: errMsg,
+          },
+          message: `Stored proposed_patch for contract "${row.id}" failed safety verification: ${errMsg}`,
+        };
       }
 
-      if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
-        driftedFiles.push({
-          path: modPath,
-          reason: 'FILE_MISSING',
-          baseline_sha256: fp?.sha256 ?? null,
-          current_sha256: null,
-          detail: `Baseline file "${modPath}" is missing on disk.`,
-        });
-        continue;
+      if (row.proposed_patch_sha256 && patchInfo.sha256 !== row.proposed_patch_sha256) {
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'PRECONDITION_FAILED',
+          dry_run: dryRun,
+          remediation: {
+            action: 'DO_NOT_RETRY',
+            retryable: false,
+            hint: 'Stored proposed_patch_sha256 does not match recomputed SHA-256; refuse corrupted patch.',
+          },
+          message: `Integrity check failed for contract "${row.id}": stored proposed_patch_sha256 (${row.proposed_patch_sha256.slice(0, 16)}...) != recomputed (${patchInfo.sha256.slice(0, 16)}...).`,
+        };
       }
 
-      const currentSha = computeFullFileSha256(fs.readFileSync(absPath));
-      if (!fp || currentSha !== fp.sha256) {
-        driftedFiles.push({
-          path: modPath,
-          reason: 'CONTENT_CHANGED',
-          baseline_sha256: fp?.sha256 ?? null,
-          current_sha256: currentSha,
-          detail: `Baseline SHA-256 drifted for "${modPath}": expected ${fp?.sha256.slice(0, 16) ?? 'none'}..., got ${currentSha.slice(0, 16)}...`,
-        });
+      // Gate 2: Cryptographic Baseline Drift Lock
+      const pointerMap = new Map<string, FileFingerprint>();
+      for (const fp of fingerprints) {
+        pointerMap.set(canonicalPointerKey(fp.path), fp);
       }
-    }
 
-    for (const createdPath of patchInfo.createdPaths) {
-      let absCreated: string;
+      const driftedFiles: ProposalDriftItem[] = [];
+      for (const modPath of patchInfo.modifiedExistingPaths) {
+        const fp = pointerMap.get(canonicalPointerKey(modPath));
+        let absPath: string;
+        try {
+          absPath = assertSafePointerPath(row.workspace_root, fp ? fp.path : modPath);
+        } catch (secErr) {
+          driftedFiles.push({
+            path: modPath,
+            reason: 'SECURITY_REJECTED',
+            baseline_sha256: fp?.sha256 ?? null,
+            current_sha256: null,
+            detail: secErr instanceof Error ? secErr.message : String(secErr),
+          });
+          continue;
+        }
+
+        if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+          driftedFiles.push({
+            path: modPath,
+            reason: 'FILE_MISSING',
+            baseline_sha256: fp?.sha256 ?? null,
+            current_sha256: null,
+            detail: `Baseline file "${modPath}" is missing on disk.`,
+          });
+          continue;
+        }
+
+        const currentSha = computeFullFileSha256(fs.readFileSync(absPath));
+        if (!fp || currentSha !== fp.sha256) {
+          driftedFiles.push({
+            path: modPath,
+            reason: 'CONTENT_CHANGED',
+            baseline_sha256: fp?.sha256 ?? null,
+            current_sha256: currentSha,
+            detail: `Baseline SHA-256 drifted for "${modPath}": expected ${fp?.sha256.slice(0, 16) ?? 'none'}..., got ${currentSha.slice(0, 16)}...`,
+          });
+        }
+      }
+
+      for (const createdPath of patchInfo.createdPaths) {
+        let absCreated: string;
+        try {
+          absCreated = assertSafePointerPath(row.workspace_root, createdPath);
+        } catch (secErr) {
+          driftedFiles.push({
+            path: createdPath,
+            reason: 'SECURITY_REJECTED',
+            baseline_sha256: null,
+            current_sha256: null,
+            detail: secErr instanceof Error ? secErr.message : String(secErr),
+          });
+          continue;
+        }
+
+        if (fs.existsSync(absCreated)) {
+          const currentSha = fs.statSync(absCreated).isFile()
+            ? computeFullFileSha256(fs.readFileSync(absCreated))
+            : null;
+          driftedFiles.push({
+            path: createdPath,
+            reason: 'TARGET_ALREADY_EXISTS',
+            baseline_sha256: null,
+            current_sha256: currentSha,
+            detail: `Patch creates new file "${createdPath}", which already exists on disk.`,
+          });
+        }
+      }
+
+      if (driftedFiles.length > 0) {
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'PROPOSAL_CONFLICT',
+          dry_run: dryRun,
+          proposed_patch_sha256: patchInfo.sha256,
+          touched_files: patchInfo.touchedPaths,
+          drifted_files: driftedFiles,
+          remediation: {
+            action: 'RESOLVE_PROPOSAL_CONFLICT',
+            retryable: false,
+            hint: 'On-disk files drifted from the dispatched baseline SHA-256. Restore baseline files before applying, or re-dispatch a fresh proposal contract against the current working tree.',
+          },
+          message: `Proposal patch rejected with PROPOSAL_CONFLICT for contract "${row.id}": ${driftedFiles.length} file(s) drifted from baseline [${driftedFiles.map((d) => d.path).join(', ')}]. Zero workspace files were modified.`,
+        };
+      }
+
+      // Gate 3: Cross-verify `git apply --numstat -z`, pre-flight `git apply --check`, and atomic `git apply`
+      const resolvedWorkspace = path.resolve(row.workspace_root);
+      const gitEnv = buildSanitizedGitApplyEnv(resolvedWorkspace);
+      const patchInput = proposedPatchText.endsWith('\n')
+        ? proposedPatchText
+        : `${proposedPatchText}\n`;
+
+      const numstatRes = spawnSync(
+        'git',
+        ['-c', 'core.symlinks=false', '-c', 'core.autocrlf=false', 'apply', '--numstat', '-z', '-'],
+        {
+          cwd: resolvedWorkspace,
+          input: patchInput,
+          encoding: 'utf8',
+          env: gitEnv,
+          windowsHide: true,
+        }
+      );
+
+      if (numstatRes.error) {
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'PRECONDITION_FAILED',
+          dry_run: dryRun,
+          proposed_patch_sha256: patchInfo.sha256,
+          git_check_error: numstatRes.error.message,
+          remediation: {
+            action: 'DO_NOT_RETRY',
+            retryable: false,
+            hint: 'Ensure git is installed and available on PATH to run apply_contract_patch.',
+          },
+          message: `Failed to invoke git apply in "${resolvedWorkspace}": ${numstatRes.error.message}`,
+        };
+      }
+
+      if (numstatRes.status !== 0) {
+        const numstatErr = (
+          numstatRes.stderr ||
+          numstatRes.stdout ||
+          'git apply --numstat exited non-zero'
+        ).trim();
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'PROPOSAL_CONFLICT',
+          dry_run: dryRun,
+          proposed_patch_sha256: patchInfo.sha256,
+          touched_files: patchInfo.touchedPaths,
+          drifted_files: [],
+          git_check_error: numstatErr,
+          remediation: {
+            action: 'RESOLVE_PROPOSAL_CONFLICT',
+            retryable: false,
+            hint: 'git apply rejected the patch structure; inspect proposed_patch or re-dispatch.',
+          },
+          message: `Proposal patch rejected by git apply --numstat for contract "${row.id}": ${numstatErr}`,
+        };
+      }
+
+      const gitParsedPaths = parseGitApplyNumstatPaths(numstatRes.stdout || '');
+      const expectedKeys = new Set(patchInfo.touchedPaths.map((p) => canonicalPointerKey(p)));
+      const gitKeys = new Set<string>();
       try {
-        absCreated = assertSafePointerPath(row.workspace_root, createdPath);
+        for (const gp of gitParsedPaths) {
+          assertSafePointerPath(resolvedWorkspace, gp);
+          gitKeys.add(canonicalPointerKey(gp));
+        }
       } catch (secErr) {
-        driftedFiles.push({
-          path: createdPath,
-          reason: 'SECURITY_REJECTED',
-          baseline_sha256: null,
-          current_sha256: null,
-          detail: secErr instanceof Error ? secErr.message : String(secErr),
-        });
-        continue;
+        const secMsg = secErr instanceof Error ? secErr.message : String(secErr);
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'PRECONDITION_FAILED',
+          dry_run: dryRun,
+          proposed_patch_sha256: patchInfo.sha256,
+          git_check_error: secMsg,
+          remediation: { action: 'DO_NOT_RETRY', retryable: false, hint: secMsg },
+          message: `git apply target path rejected by security policy for contract "${row.id}": ${secMsg}`,
+        };
       }
 
-      if (fs.existsSync(absCreated)) {
-        const currentSha = fs.statSync(absCreated).isFile()
-          ? computeFullFileSha256(fs.readFileSync(absCreated))
-          : null;
-        driftedFiles.push({
-          path: createdPath,
-          reason: 'TARGET_ALREADY_EXISTS',
-          baseline_sha256: null,
-          current_sha256: currentSha,
-          detail: `Patch creates new file "${createdPath}", which already exists on disk.`,
-        });
+      const hasKeyMismatch =
+        gitKeys.size !== expectedKeys.size ||
+        Array.from(gitKeys).some((k) => !expectedKeys.has(k));
+      if (hasKeyMismatch) {
+        const diffDetail = `git apply resolved [${gitParsedPaths.join(', ')}], which differs from validated targets [${patchInfo.touchedPaths.join(', ')}].`;
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'PRECONDITION_FAILED',
+          dry_run: dryRun,
+          proposed_patch_sha256: patchInfo.sha256,
+          git_check_error: diffDetail,
+          remediation: { action: 'DO_NOT_RETRY', retryable: false, hint: diffDetail },
+          message: `Parser consistency guard blocked contract "${row.id}": ${diffDetail}`,
+        };
       }
-    }
 
-    if (driftedFiles.length > 0) {
-      return {
-        ok: false,
-        contract_id: row.id,
-        status: 'PROPOSAL_CONFLICT',
-        dry_run: dryRun,
-        proposed_patch_sha256: patchInfo.sha256,
-        touched_files: patchInfo.touchedPaths,
-        drifted_files: driftedFiles,
-        remediation: {
-          action: 'RESOLVE_PROPOSAL_CONFLICT',
-          retryable: false,
-          hint: 'On-disk files drifted from the dispatched baseline SHA-256. Restore baseline files before applying, or re-dispatch a fresh proposal contract against the current working tree.',
-        },
-        message: `Proposal patch rejected with PROPOSAL_CONFLICT for contract "${row.id}": ${driftedFiles.length} file(s) drifted from baseline [${driftedFiles.map((d) => d.path).join(', ')}]. Zero workspace files were modified.`,
-      };
-    }
+      const checkRes = spawnSync(
+        'git',
+        ['-c', 'core.symlinks=false', '-c', 'core.autocrlf=false', 'apply', '--check', '--whitespace=nowarn', '-'],
+        {
+          cwd: resolvedWorkspace,
+          input: patchInput,
+          encoding: 'utf8',
+          env: gitEnv,
+          windowsHide: true,
+        }
+      );
 
-    // Gate 3: Pre-flight `git apply --check` and atomic `git apply`
-    const resolvedWorkspace = path.resolve(row.workspace_root);
-    const realWorkspace = fs.existsSync(resolvedWorkspace)
-      ? fs.realpathSync(resolvedWorkspace)
-      : resolvedWorkspace;
-    const ceilingDirs = [path.dirname(resolvedWorkspace), path.dirname(realWorkspace)].join(
-      path.delimiter
-    );
-    const gitEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES
-        ? `${process.env.GIT_CEILING_DIRECTORIES}${path.delimiter}${ceilingDirs}`
-        : ceilingDirs,
-    };
-    const patchInput = row.proposed_patch.endsWith('\n')
-      ? row.proposed_patch
-      : `${row.proposed_patch}\n`;
+      if (checkRes.error || checkRes.status !== 0) {
+        const checkErr = checkRes.error
+          ? checkRes.error.message
+          : (checkRes.stderr || checkRes.stdout || 'git apply --check exited non-zero').trim();
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'PROPOSAL_CONFLICT',
+          dry_run: dryRun,
+          proposed_patch_sha256: patchInfo.sha256,
+          touched_files: patchInfo.touchedPaths,
+          drifted_files: [],
+          git_check_error: checkErr,
+          remediation: {
+            action: 'RESOLVE_PROPOSAL_CONFLICT',
+            retryable: false,
+            hint: 'git apply --check rejected the patch hunk context against workspace_root; inspect proposed_patch or re-dispatch the proposal contract.',
+          },
+          message: `Proposal patch rejected by git apply --check for contract "${row.id}": ${checkErr}`,
+        };
+      }
 
-    const checkRes = spawnSync('git', ['apply', '--check', '--whitespace=nowarn', '-'], {
-      cwd: resolvedWorkspace,
-      input: patchInput,
-      encoding: 'utf8',
-      env: gitEnv,
-      windowsHide: true,
-    });
+      if (dryRun) {
+        return {
+          ok: true,
+          contract_id: row.id,
+          status: 'DRY_RUN_OK',
+          dry_run: true,
+          proposed_patch_sha256: patchInfo.sha256,
+          touched_files: patchInfo.touchedPaths,
+          message: `Dry-run passed for contract "${row.id}": baseline SHA-256 lock and git apply --check succeeded across [${patchInfo.touchedPaths.join(', ')}].`,
+        };
+      }
 
-    if (checkRes.error) {
-      return {
-        ok: false,
-        contract_id: row.id,
-        status: 'PRECONDITION_FAILED',
-        dry_run: dryRun,
-        proposed_patch_sha256: patchInfo.sha256,
-        git_check_error: checkRes.error.message,
-        remediation: {
-          action: 'DO_NOT_RETRY',
-          retryable: false,
-          hint: 'Ensure git is installed and available on PATH to run apply_contract_patch.',
-        },
-        message: `Failed to invoke git apply --check in "${resolvedWorkspace}": ${checkRes.error.message}`,
-      };
-    }
+      const applyRes = spawnSync(
+        'git',
+        ['-c', 'core.symlinks=false', '-c', 'core.autocrlf=false', 'apply', '--whitespace=nowarn', '-'],
+        {
+          cwd: resolvedWorkspace,
+          input: patchInput,
+          encoding: 'utf8',
+          env: gitEnv,
+          windowsHide: true,
+        }
+      );
 
-    if (checkRes.status !== 0) {
-      const checkErr = (checkRes.stderr || checkRes.stdout || 'git apply --check exited non-zero').trim();
-      return {
-        ok: false,
-        contract_id: row.id,
-        status: 'PROPOSAL_CONFLICT',
-        dry_run: dryRun,
-        proposed_patch_sha256: patchInfo.sha256,
-        touched_files: patchInfo.touchedPaths,
-        drifted_files: [],
-        git_check_error: checkErr,
-        remediation: {
-          action: 'RESOLVE_PROPOSAL_CONFLICT',
-          retryable: false,
-          hint: 'git apply --check rejected the patch hunk context against workspace_root; inspect proposed_patch or re-dispatch the proposal contract.',
-        },
-        message: `Proposal patch rejected by git apply --check for contract "${row.id}": ${checkErr}`,
-      };
-    }
+      if (applyRes.error || applyRes.status !== 0) {
+        const applyErr = applyRes.error
+          ? applyRes.error.message
+          : (applyRes.stderr || applyRes.stdout || 'git apply exited non-zero').trim();
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'PROPOSAL_CONFLICT',
+          dry_run: false,
+          proposed_patch_sha256: patchInfo.sha256,
+          touched_files: patchInfo.touchedPaths,
+          drifted_files: [],
+          git_check_error: applyErr,
+          remediation: {
+            action: 'RESOLVE_PROPOSAL_CONFLICT',
+            retryable: false,
+            hint: 'git apply failed; inspect workspace_root status and resolve patch conflict manually.',
+          },
+          message: `git apply failed for contract "${row.id}": ${applyErr}`,
+        };
+      }
 
-    if (dryRun) {
+      // Re-hash surviving touched files; for untouched pointer files, include only if unmutated & safe
+      const deletedKeySet = new Set(patchInfo.deletedPaths.map((p) => canonicalPointerKey(p)));
+      const touchedKeySet = new Set(patchInfo.touchedPaths.map((p) => canonicalPointerKey(p)));
+      const verifiedShaMap: Record<string, string> = {};
+
+      for (const touchedRel of patchInfo.touchedPaths) {
+        const tKey = canonicalPointerKey(touchedRel);
+        if (deletedKeySet.has(tKey)) continue;
+        const matchingFp = pointerMap.get(tKey);
+        const key = matchingFp ? matchingFp.path : touchedRel;
+        if (verifiedShaMap[key]) continue;
+        const absTouched = assertSafePointerPath(resolvedWorkspace, key);
+        if (fs.existsSync(absTouched) && fs.statSync(absTouched).isFile()) {
+          verifiedShaMap[key] = computeFullFileSha256(fs.readFileSync(absTouched));
+        }
+      }
+
+      for (const fp of fingerprints) {
+        const fpKey = canonicalPointerKey(fp.path);
+        if (deletedKeySet.has(fpKey) || touchedKeySet.has(fpKey)) continue;
+        try {
+          const absFp = assertSafePointerPath(resolvedWorkspace, fp.path);
+          if (fs.existsSync(absFp) && fs.statSync(absFp).isFile()) {
+            const currSha = computeFullFileSha256(fs.readFileSync(absFp));
+            if (currSha === fp.sha256) {
+              verifiedShaMap[fp.path] = currSha;
+            }
+          }
+        } catch {
+          // Do not abort DB state transition over an untouched pointer outside the applied patch
+        }
+      }
+
+      const updRes = this.db
+        .prepare(
+          `UPDATE contracts
+           SET verified_sha256_json = ?,
+               proposal_applied_at = ?
+           WHERE id = ? AND status = 'COMPLETED' AND proposal_applied_at IS NULL`
+        )
+        .run(JSON.stringify(verifiedShaMap), nowMs, row.id);
+
+      if (Number(updRes.changes) !== 1) {
+        return {
+          ok: false,
+          contract_id: row.id,
+          status: 'ALREADY_APPLIED',
+          dry_run: false,
+          proposed_patch_sha256: patchInfo.sha256,
+          remediation: {
+            action: 'DO_NOT_RETRY',
+            retryable: false,
+            hint: 'Concurrent apply_contract_patch already updated proposal_applied_at.',
+          },
+          message: `Concurrent application detected for contract "${row.id}".`,
+        };
+      }
+
+      const callerLabel = callerIdentity || 'requester';
       return {
         ok: true,
         contract_id: row.id,
-        status: 'DRY_RUN_OK',
-        dry_run: true,
-        proposed_patch_sha256: patchInfo.sha256,
-        touched_files: patchInfo.touchedPaths,
-        message: `Dry-run passed for contract "${row.id}": baseline SHA-256 lock and git apply --check succeeded across [${patchInfo.touchedPaths.join(', ')}].`,
-      };
-    }
-
-    const applyRes = spawnSync('git', ['apply', '--whitespace=nowarn', '-'], {
-      cwd: resolvedWorkspace,
-      input: patchInput,
-      encoding: 'utf8',
-      env: gitEnv,
-      windowsHide: true,
-    });
-
-    if (applyRes.error || applyRes.status !== 0) {
-      const applyErr = applyRes.error
-        ? applyRes.error.message
-        : (applyRes.stderr || applyRes.stdout || 'git apply exited non-zero').trim();
-      return {
-        ok: false,
-        contract_id: row.id,
-        status: 'PROPOSAL_CONFLICT',
+        status: 'APPLIED',
         dry_run: false,
         proposed_patch_sha256: patchInfo.sha256,
+        proposal_applied_at: nowMs,
         touched_files: patchInfo.touchedPaths,
-        drifted_files: [],
-        git_check_error: applyErr,
-        remediation: {
-          action: 'RESOLVE_PROPOSAL_CONFLICT',
-          retryable: false,
-          hint: 'git apply failed; inspect workspace_root status and resolve patch conflict manually.',
-        },
-        message: `git apply failed for contract "${row.id}": ${applyErr}`,
+        verified_sha256: verifiedShaMap,
+        message: `Proposal patch (sha256: ${patchInfo.sha256.slice(0, 16)}...) for contract "${row.id}" applied cleanly by "${callerLabel}" across ${patchInfo.touchedPaths.length} file(s) [${patchInfo.touchedPaths.join(', ')}].`,
       };
-    }
-
-    // Re-hash all surviving pointer files and newly created patch files into verified_sha256_json
-    const deletedNormSet = new Set(patchInfo.deletedPaths.map((p) => normalizeRelPointerPath(p)));
-    const verifiedShaMap: Record<string, string> = {};
-
-    for (const fp of fingerprints) {
-      if (deletedNormSet.has(normalizeRelPointerPath(fp.path))) continue;
-      const absFp = assertSafePointerPath(resolvedWorkspace, fp.path);
-      if (fs.existsSync(absFp) && fs.statSync(absFp).isFile()) {
-        verifiedShaMap[fp.path] = computeFullFileSha256(fs.readFileSync(absFp));
+    } finally {
+      if (!dryRun) {
+        try {
+          this.releaseDaemonLease({ lock_id: applyLockId, owner_token: applyOwnerToken });
+        } catch {
+          // ignore lease cleanup error
+        }
       }
     }
-
-    for (const touchedRel of patchInfo.touchedPaths) {
-      if (deletedNormSet.has(normalizeRelPointerPath(touchedRel))) continue;
-      const matchingFp = pointerMap.get(normalizeRelPointerPath(touchedRel));
-      const key = matchingFp ? matchingFp.path : touchedRel;
-      if (verifiedShaMap[key]) continue;
-      const absTouched = assertSafePointerPath(resolvedWorkspace, key);
-      if (fs.existsSync(absTouched) && fs.statSync(absTouched).isFile()) {
-        verifiedShaMap[key] = computeFullFileSha256(fs.readFileSync(absTouched));
-      }
-    }
-
-    const updRes = this.db
-      .prepare(
-        `UPDATE contracts
-         SET verified_sha256_json = ?,
-             proposal_applied_at = ?
-         WHERE id = ? AND status = 'COMPLETED' AND proposal_applied_at IS NULL`
-      )
-      .run(JSON.stringify(verifiedShaMap), nowMs, row.id);
-
-    if (Number(updRes.changes) !== 1) {
-      return {
-        ok: false,
-        contract_id: row.id,
-        status: 'ALREADY_APPLIED',
-        dry_run: false,
-        proposed_patch_sha256: patchInfo.sha256,
-        remediation: {
-          action: 'DO_NOT_RETRY',
-          retryable: false,
-          hint: 'Concurrent apply_contract_patch already updated proposal_applied_at.',
-        },
-        message: `Concurrent application detected for contract "${row.id}".`,
-      };
-    }
-
-    const callerLabel = input.agent_id?.trim() || this.defaultAgentName?.trim() || 'requester';
-    return {
-      ok: true,
-      contract_id: row.id,
-      status: 'APPLIED',
-      dry_run: false,
-      proposed_patch_sha256: patchInfo.sha256,
-      proposal_applied_at: nowMs,
-      touched_files: patchInfo.touchedPaths,
-      verified_sha256: verifiedShaMap,
-      message: `Proposal patch (sha256: ${patchInfo.sha256.slice(0, 16)}...) for contract "${row.id}" applied cleanly by "${callerLabel}" across ${patchInfo.touchedPaths.length} file(s) [${patchInfo.touchedPaths.join(', ')}].`,
-    };
   }
 
   /**

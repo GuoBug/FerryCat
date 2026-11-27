@@ -4719,19 +4719,51 @@ async function test23_Adr0007_RoleScopingOverlapProposalAndRemediation(): Promis
       include_patch: true,
     }).contracts[0];
     assert.strictEqual(inspectedFull.proposed_patch, validProposalPatch);
+
+    // Pre-apply verifyContract on COMPLETED unapplied proposal: valid when clean, catches TARGET_ALREADY_EXISTS
+    const unappliedCleanVerify = engineReloaded.verifyContract({ contract_id: propDispatched.contract_id });
+    assert.strictEqual(unappliedCleanVerify.valid, true);
+    assert.strictEqual(unappliedCleanVerify.fulfillable, false);
+    assert.ok(unappliedCleanVerify.message.includes('(unapplied)'), unappliedCleanVerify.message);
+
+    fs.writeFileSync(calcTestPath, '// pre-existing conflicting file\n', 'utf8');
+    const unappliedConflictVerify = engineReloaded.verifyContract({ contract_id: propDispatched.contract_id });
+    assert.strictEqual(unappliedConflictVerify.valid, false);
+    assert.strictEqual(unappliedConflictVerify.dirty_files[0]?.reason, 'CONTENT_CHANGED');
+    assert.match(unappliedConflictVerify.dirty_files[0]?.detail ?? '', /already exists on disk/i);
+    fs.unlinkSync(calcTestPath);
+
     engineReloaded.close();
 
     // 5) CLI `apply --dry-run` followed by `bin/ferrycat.js apply`
-    const runCliCmd = (bin: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> =>
+    const runCliCmd = (
+      bin: string,
+      args: string[],
+      extraEnv: Record<string, string> = { AGENT_NAME: 'antigravity' }
+    ): Promise<{ code: number; stdout: string; stderr: string }> =>
       new Promise((resolve) => {
         const execArgs = bin === cliPath ? ['--experimental-sqlite', bin, ...args] : [bin, ...args];
         execFile(
           process.execPath,
           execArgs,
-          { env: { ...process.env, FERRYCAT_DB_PATH: dbPath, NODE_NO_WARNINGS: '1' } },
+          { env: { ...process.env, FERRYCAT_DB_PATH: dbPath, NODE_NO_WARNINGS: '1', ...extraEnv } },
           (err, stdout, stderr) => resolve({ code: err ? ((err as any).code ?? 1) : 0, stdout, stderr })
         );
       });
+
+    // Unauthorized worker agent attempting CLI apply must fail with exit code 1 + remediation envelope
+    const unauthorizedCliApply = await runCliCmd(cliPath, [
+      'apply',
+      '--id',
+      propDispatched.contract_id,
+      '--agent',
+      'workbuddy',
+    ]);
+    assert.strictEqual(unauthorizedCliApply.code, 1);
+    const unauthorizedJson = JSON.parse(unauthorizedCliApply.stderr);
+    assert.strictEqual(unauthorizedJson.ok, false);
+    assert.match(unauthorizedJson.error, /Permission denied/i);
+    assert.strictEqual(unauthorizedJson.remediation?.action, 'DO_NOT_RETRY');
 
     const dryApplyCli = await runCliCmd(cliPath, [
       'apply',
@@ -5015,9 +5047,212 @@ async function test23_Adr0007_RoleScopingOverlapProposalAndRemediation(): Promis
     assert.strictEqual(timedOutFulfill.remediation?.action, 'REDISPATCH_WITH_FRESH_BASELINE');
     assert.strictEqual(timedOutFulfill.remediation?.retryable, false);
 
-    enginePost.close();
     console.log(
       '  PASS [23E - Remediation Matrix]: Verified action + retryable across POINTER_STALE, RETRY_NEEDED, VALIDATION_FAILED, RENEW_OR_RELEASE, TIMED_OUT, and DO_NOT_RETRY.'
+    );
+
+    // -------------------------------------------------------------------------
+    // 23F: White-Box Security Hardening, Git Ceiling Isolation & Daemon Recovery
+    // -------------------------------------------------------------------------
+    // 1. Differential patch parser bypasses (octal NUL, space timestamp, Win32 trailing dot/space, .git/hooks, modes, -p1 prefix, duplicate ---)
+    const hardenedMaliciousPatches = [
+      'diff --git "a/.env\\000.txt" "b/.env\\000.txt"\nnew file mode 100644\n--- /dev/null\n+++ "b/.env\\000.txt"\n@@ -0,0 +1 @@\n+PWN=1\n',
+      '--- /dev/null\n+++ b/.env 2026-11-26 12:00:00 +0000\n@@ -0,0 +1 @@\n+PWN=1\n',
+      'diff --git "a/.env." "b/.env."\nnew file mode 100644\n--- /dev/null\n+++ "b/.env."\n@@ -0,0 +1 @@\n+PWN=1\n',
+      'diff --git "a/.env " "b/.env "\nnew file mode 100644\n--- /dev/null\n+++ "b/.env "\n@@ -0,0 +1 @@\n+PWN=1\n',
+      'diff --git a/.git/hooks/pre-commit b/.git/hooks/pre-commit\nnew file mode 100755\n--- /dev/null\n+++ b/.git/hooks/pre-commit\n@@ -0,0 +1 @@\n+#!/bin/sh\n',
+      'diff --git a/calc.ts b/calc.ts\nold mode 100644\nnew mode 120000\n',
+      'diff --git a/link.ts b/link.ts\nnew file mode 0120000\n--- /dev/null\n+++ b/link.ts\n@@ -0,0 +1 @@\n+calc.ts\n',
+      'diff --git a/submod b/submod\nnew file mode 160000\n--- /dev/null\n+++ b/submod\n@@ -0,0 +1 @@\n+Subproject commit 0123456789abcdef0123456789abcdef01234567\n',
+      '--- sub/calc.ts\n+++ sub/calc.ts\n@@ -1 +1 @@\n-old\n+new\n',
+      'diff --git a/calc.ts b/calc.ts\n--- /dev/null\n--- a/calc.ts\n+++ b/calc.ts\n@@ -1 +1 @@\n-old\n+new\n',
+    ];
+    for (const badPatch of hardenedMaliciousPatches) {
+      assert.throws(
+        () => assertSafeProposalPatch(propDir, badPatch, ['calc.ts']),
+        (err: unknown) => err instanceof Error,
+        `Expected assertSafeProposalPatch to reject vector: ${JSON.stringify(badPatch.slice(0, 60))}`
+      );
+    }
+
+    // 2. CLI apply returns non-zero exit code (1) on ALREADY_APPLIED / PROPOSAL_CONFLICT
+    const dupApplyCli = await runCliCmd(cliPath, ['apply', '--id', propDispatched.contract_id]);
+    assert.strictEqual(dupApplyCli.code, 1, 'CLI apply must exit with code 1 when ok === false');
+    assert.strictEqual(JSON.parse(dupApplyCli.stdout).status, 'ALREADY_APPLIED');
+
+    const conflictApplyCli = await runCliCmd(cliPath, ['apply', '--id', cConflict.contract_id]);
+    assert.strictEqual(conflictApplyCli.code, 1, 'CLI apply must exit with code 1 on PROPOSAL_CONFLICT');
+    assert.strictEqual(JSON.parse(conflictApplyCli.stdout).status, 'PROPOSAL_CONFLICT');
+
+    // 3. Subdirectory inside parent Git repo + lowercase Windows drive letter + hostile GIT_DIR + deleted file post-verify
+    const { spawnSync: spawnSyncLocal } = await import('node:child_process');
+    const gitParentRepo = path.join(dir, 'parent-git-repo');
+    const gitNestedWs = path.join(gitParentRepo, 'nested-subws');
+    fs.mkdirSync(gitNestedWs, { recursive: true });
+    spawnSyncLocal('git', ['init'], { cwd: gitParentRepo, windowsHide: true });
+    fs.writeFileSync(path.join(gitNestedWs, 'keep.ts'), 'export const k = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(gitNestedWs, 'obsolete.ts'), 'export const dead = true;\n', 'utf8');
+
+    const wsWithLowerDrive =
+      process.platform === 'win32' && /^[A-Z]:/.test(gitNestedWs)
+        ? gitNestedWs[0].toLowerCase() + gitNestedWs.slice(1)
+        : gitNestedWs;
+
+    const cNested = enginePost.dispatchContract({
+      requester_agent: 'antigravity',
+      target_agent: 'workbuddy',
+      task_type: 'implementation',
+      write_mode: 'proposal',
+      title: 'Subdirectory git ceiling & deletion proposal test',
+      context_summary: 'Modify keep.ts and delete obsolete.ts inside nested subdir',
+      workspace_root: wsWithLowerDrive,
+      pointers: [{ path: 'keep.ts' }, { path: 'obsolete.ts' }],
+    });
+    const pNested = await enginePost.pollNextTask({ agent_id: 'workbuddy' });
+    const nestedPatch = [
+      'diff --git a/keep.ts b/keep.ts',
+      '--- a/keep.ts',
+      '+++ b/keep.ts',
+      '@@ -1 +1 @@',
+      '-export const k = 1;',
+      '+export const k = 42;',
+      'diff --git a/obsolete.ts b/obsolete.ts',
+      'deleted file mode 100644',
+      '--- a/obsolete.ts',
+      '+++ /dev/null',
+      '@@ -1 +0,0 @@',
+      '-export const dead = true;',
+      '',
+    ].join('\n');
+    const fNested = enginePost.fulfillContract({
+      contract_id: cNested.contract_id,
+      agent_id: 'workbuddy',
+      claim_token: pNested.contract?.claim_token,
+      result_summary: 'Updated keep.ts and removed obsolete.ts',
+      proposed_patch: nestedPatch,
+    });
+    assert.strictEqual(fNested.status, 'COMPLETED');
+
+    const prevGitDir = process.env.GIT_DIR;
+    process.env.GIT_DIR = path.join(dir, 'nonexistent-hostile-git-dir');
+    let nestedApply;
+    try {
+      nestedApply = enginePost.applyContractPatch({
+        contract_id: cNested.contract_id,
+        agent_id: 'antigravity',
+      });
+    } finally {
+      if (prevGitDir === undefined) {
+        delete process.env.GIT_DIR;
+      } else {
+        process.env.GIT_DIR = prevGitDir;
+      }
+    }
+    assert.strictEqual(nestedApply.ok, true, JSON.stringify(nestedApply));
+    assert.strictEqual(nestedApply.status, 'APPLIED');
+    assert.strictEqual(fs.readFileSync(path.join(gitNestedWs, 'keep.ts'), 'utf8'), 'export const k = 42;\n');
+    assert.strictEqual(fs.existsSync(path.join(gitNestedWs, 'obsolete.ts')), false);
+
+    const nestedVerifyClean = enginePost.verifyContract({ contract_id: cNested.contract_id });
+    assert.strictEqual(nestedVerifyClean.valid, true);
+
+    // Resurrecting deleted file after apply must be caught as post-completion drift!
+    fs.writeFileSync(path.join(gitNestedWs, 'obsolete.ts'), 'export const resurrected = 1;\n', 'utf8');
+    const nestedVerifyResurrected = enginePost.verifyContract({ contract_id: cNested.contract_id });
+    assert.strictEqual(nestedVerifyResurrected.valid, false);
+    assert.ok(nestedVerifyResurrected.dirty_files.some((d) => d.path === 'obsolete.ts'));
+
+    // 4. FerryCatDaemon journal crash recovery re-queues zero-write proposal contracts
+    const { FerryCatDaemon } = await import('../src/daemon.js');
+    const { parseExecDelivery } = await import('../src/delivery.js');
+    const legacyPropDelivery = parseExecDelivery(
+      JSON.stringify({
+        ok: true,
+        result_summary: 'Legacy proposal output',
+        proposed_patch: nestedPatch,
+        artifacts_pointers: [{ path: 'keep.ts', description: 'Updated module' }],
+      })
+    );
+    assert.ok(legacyPropDelivery.ok && legacyPropDelivery.source === 'LEGACY_KEYS');
+    assert.strictEqual(legacyPropDelivery.ok && legacyPropDelivery.proposed_patch, nestedPatch);
+    assert.deepStrictEqual(legacyPropDelivery.ok && legacyPropDelivery.artifacts_pointers, [{ path: 'keep.ts', description: 'Updated module' }]);
+
+    const cDaemonProp = enginePost.dispatchContract({
+      requester_agent: 'antigravity',
+      target_agent: 'daemon-prop-agent',
+      task_type: 'implementation',
+      write_mode: 'proposal',
+      title: 'Orphaned daemon proposal crash recovery test',
+      context_summary: 'Must re-queue to SUBMITTED instead of FAILED',
+      workspace_root: propDir,
+      pointers: [{ path: 'calc.ts' }],
+    });
+    const pDaemonProp = await enginePost.pollNextTask({ agent_id: 'daemon-prop-agent' });
+    assert.strictEqual(pDaemonProp.status, 'CLAIMED');
+    enginePost.close();
+
+    const propDaemonCfg = path.join(dir, 'prop-daemon-cfg.json');
+    fs.writeFileSync(
+      propDaemonCfg,
+      JSON.stringify({
+        version: 1,
+        daemon: {
+          lock_id: 'prop-recovery-lock',
+          lease_ttl_sec: 10,
+          heartbeat_interval_ms: 2000,
+          poll_interval_ms: 500,
+          notify: false,
+        },
+        agents: {},
+      }),
+      'utf8'
+    );
+    const seedDaemon = new FerryCatDaemon({ configPath: propDaemonCfg, dbPath, notify: false });
+    const fakeCrashLines = [
+      JSON.stringify({
+        seq: 1,
+        timestamp: Date.now() - 2000,
+        event: 'TASK_DISPATCHING',
+        daemon_owner_token: 'crashed-prop-daemon',
+        daemon_pid: 999999,
+        daemon_started_at: Date.now() - 5000,
+        lock_id: 'prop-recovery-lock',
+        contract_id: cDaemonProp.contract_id,
+        target_agent: 'daemon-prop-agent',
+        task_type: 'implementation',
+        claim_token: pDaemonProp.contract?.claim_token,
+      }),
+      JSON.stringify({
+        seq: 2,
+        timestamp: Date.now() - 1500,
+        event: 'CHILD_SPAWNED',
+        daemon_owner_token: 'crashed-prop-daemon',
+        daemon_pid: 999999,
+        daemon_started_at: Date.now() - 5000,
+        lock_id: 'prop-recovery-lock',
+        contract_id: cDaemonProp.contract_id,
+        target_agent: 'daemon-prop-agent',
+        claim_token: pDaemonProp.contract?.claim_token,
+        child_pid: 999998,
+      }),
+    ].join('\n') + '\n';
+    fs.writeFileSync(seedDaemon.journalPath, fakeCrashLines, 'utf8');
+    seedDaemon.engine.close();
+
+    const healerDaemon = new FerryCatDaemon({ configPath: propDaemonCfg, dbPath, notify: false });
+    const propRecovered = healerDaemon.recoverFromJournal();
+    assert.strictEqual(propRecovered.length, 1);
+    assert.strictEqual(
+      propRecovered[0].action,
+      'RELEASED_TO_QUEUE',
+      `Zero-write proposal contract must re-queue on crash recovery, got: ${propRecovered[0].action}`
+    );
+    const recoveredPropRow = healerDaemon.engine.inspectMeshState({ contract_id: cDaemonProp.contract_id }).contracts[0];
+    assert.strictEqual(recoveredPropRow.status, 'SUBMITTED');
+    healerDaemon.engine.close();
+
+    console.log(
+      '  PASS [23F - Hardened Audit Suite]: 10 patch-parser bypasses blocked, requester auth + CLI exit code 1 verified, subdir GIT_CEILING_DIRECTORIES & deleted-file drift verified, and daemon proposal crash recovery re-queued cleanly.'
     );
   } finally {
     cleanup();

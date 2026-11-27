@@ -304,7 +304,7 @@ npx ferrycat inspect --target antigravity
 ### 2. 交付前只读预检（Pre-Flight Verify）
 在正式交付前，无需变更契约状态即可安全核验磁盘文件指针一致性，杜绝因未落盘修改导致的假阳性交付：
 ```bash
-npx ferrycat verify <CONTRACT_ID>
+npx ferrycat verify --id <CONTRACT_ID>
 ```
 
 ### 3. 本地 CI 与自动化 Worker 执行

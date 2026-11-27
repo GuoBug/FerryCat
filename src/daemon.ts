@@ -63,6 +63,7 @@ export interface DaemonJournalEntry {
   contract_id: string;
   target_agent: string;
   task_type?: string;
+  write_mode?: string;
   claim_token?: string;
   exec_file?: string;
   child_pid?: number | null;
@@ -618,6 +619,7 @@ export class FerryCatDaemon {
         contract_id: string;
         target_agent: string;
         task_type?: string;
+        write_mode?: string;
         claim_token?: string;
         exec_file?: string;
         daemon_owner_token: string;
@@ -637,6 +639,7 @@ export class FerryCatDaemon {
           contract_id: entry.contract_id,
           target_agent: entry.target_agent,
           task_type: entry.task_type,
+          write_mode: entry.write_mode,
           claim_token: entry.claim_token,
           exec_file: entry.exec_file,
           daemon_owner_token: entry.daemon_owner_token,
@@ -652,6 +655,8 @@ export class FerryCatDaemon {
           inFlightMap.set(key, {
             contract_id: entry.contract_id,
             target_agent: entry.target_agent,
+            task_type: entry.task_type,
+            write_mode: entry.write_mode,
             claim_token: entry.claim_token,
             daemon_owner_token: entry.daemon_owner_token,
             daemon_pid: entry.daemon_pid,
@@ -710,8 +715,10 @@ export class FerryCatDaemon {
         } else if (!flight.claim_token || !snap.claim_token || snap.claim_token === flight.claim_token) {
           const effectiveToken = flight.claim_token ?? snap.claim_token ?? undefined;
           const effectiveTaskType = flight.task_type ?? snap.task_type;
-          const isMutationTask =
-            effectiveTaskType === 'implementation' || effectiveTaskType === 'test_generation';
+          const effectiveWriteMode = flight.write_mode ?? snap.write_mode ?? 'direct';
+          const isDirectMutationTask =
+            (effectiveTaskType === 'implementation' || effectiveTaskType === 'test_generation') &&
+            effectiveWriteMode !== 'proposal';
 
           const childAlive = Boolean(
             flight.child_pid && flight.child_pid !== process.pid && isProcessAlive(flight.child_pid)
@@ -762,7 +769,7 @@ export class FerryCatDaemon {
                 { level: 'error', event: 'ORPHAN_QUARANTINED', webhookUrl: this.webhookUrl }
               );
             }
-          } else if (isMutationTask) {
+          } else if (isDirectMutationTask) {
             // Mutation task protection: never auto-requeue interrupted implementation/test_generation tasks
             this.engine.failContract({
               contract_id: flight.contract_id,
@@ -1154,6 +1161,7 @@ export class FerryCatDaemon {
       contract_id: contract.contract_id,
       target_agent: contract.target_agent,
       task_type: contract.task_type,
+      write_mode: contract.write_mode,
       claim_token: contract.claim_token,
       exec_file: handler.exec_file,
     });

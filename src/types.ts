@@ -336,7 +336,7 @@ export interface InspectMeshStateInput {
   target_agent?: string;
   status?: ContractStatus | 'ACTIVE' | 'ALL';
   limit?: number;
-  /** When true, includes the raw git_patch string in each inspected contract row (default: false to avoid multi-hundred-KB responses). */
+  /** When true, includes the raw git_patch and proposed_patch strings in each inspected contract row (default: false to avoid multi-hundred-KB responses). */
   include_patch?: boolean;
 }
 

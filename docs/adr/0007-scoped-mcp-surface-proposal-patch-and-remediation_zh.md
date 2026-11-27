@@ -68,9 +68,9 @@ flowchart TD
    - 通过 `assertSafeProposalPatch` 校验 `proposed_patch`：非空合法 unified diff（$\le 512\text{KB}$）、含有效 `@@` hunk 与增删行、禁止符号链接模式（`120000`）、所有触及路径通过 `assertSafePointerPath`（含新建文件的祖先目录软链越界检查），且所有被修改/删除的既有文件必须已在 `pointers` 中锁定基线。缺失或格式非法的补丁计入可恢复 `RETRY_NEEDED`（`FIX_PATCH_AND_RESUBMIT`）。
 3. **Requester 基线锁校验与原子应用（`apply_contract_patch` / `ferrycat-cli apply`）**：
    - 支持 `dry_run: true` 纯预检模式；
-   - **门禁 1（状态与防重放）**：要求契约处于 `COMPLETED`、`write_mode === 'proposal'`、含非空 `proposed_patch` 且 `proposal_applied_at === null`（已应用工单返回 `ALREADY_APPLIED` 拒绝重复打补丁）；
+   - **门禁 1（归属授权、状态与防重放）**：核验调用方身份（若指定身份则必须匹配 `requester_agent`），要求契约处于 `COMPLETED`、`write_mode === 'proposal'`、含非空 `proposed_patch` 且 `proposal_applied_at === null`（配合 `daemon_locks` 短租约互斥锁阻断并发重放，已应用工单返回 `ALREADY_APPLIED`）；
    - **门禁 2（加密基线防漂移锁）**：逐一核验补丁触及的所有既有 `pointers` 文件当前磁盘 SHA-256 必须严格等于派单基线 `pointers_json` 的 SHA-256，且补丁新建文件（`--- /dev/null`）在磁盘上尚未存在。一旦发单后本地文件发生任何字节变动（即便变动行与补丁 hunk 不重叠），立即以 `PROPOSAL_CONFLICT` 拒绝并返回基线/当前哈希对照，**严禁自动模糊合并或强行覆盖**；
-   - **门禁 3（`git apply` 预检与落盘审计链）**：通过 `GIT_CEILING_DIRECTORIES` 锁定工作区边界，先执行 `git apply --check --whitespace=nowarn -` 预检，非 `dry_run` 下执行 `git apply` 原子落盘，重算变更后文件及新增文件的 SHA-256 写入 `verified_sha256_json` 并记录 `proposal_applied_at`。
+   - **门禁 3（`git apply --numstat -z` 交叉核验与落盘审计链）**：剥离宿主的 `GIT_DIR` / `GIT_WORK_TREE` 环境变量，结合 `fs.realpathSync.native` 写入大小写完备的 `GIT_CEILING_DIRECTORIES`，先通过 `git -c core.symlinks=false apply --numstat -z -` 交叉比对 Git 原生解析出的目标文件集与 Node 校验集合 100% 一致，再执行 `git -c core.symlinks=false apply --check --whitespace=nowarn -` 预检，非 `dry_run` 下原子落盘，重算变更后文件及新增文件的 SHA-256 写入 `verified_sha256_json` 并记录 `proposal_applied_at`。
 
 ### 2.4 机器可分支的结构化自愈信封（`remediation` Envelope）
 所有非正常完结分支与顶层错误统一附带可选 `remediation: { action, retryable, hint }`：

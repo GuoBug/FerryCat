@@ -656,14 +656,16 @@ export async function executeTaskAndFulfill(
         //       burns the single ADR-0004 strike and forces a terminal POINTER_STALE
         //       with nobody in the loop to restore the files. Never auto-retry it.
         const isToctouRejection =
-          (fulfillRes.toctou_strike ?? 0) > 0 && (fulfillRes.retry_count ?? 0) === 0;
+          fulfillRes.remediation?.action === 'RESTORE_POINTERS_AND_VERIFY' ||
+          ((fulfillRes.toctou_strike ?? 0) > 0 && (fulfillRes.retry_count ?? 0) === 0);
         if (isToctouRejection) {
+          const deliveryChannelHint =
+            contract.write_mode === 'proposal' ? 'proposed_patch' : 'structured_output.fixes';
           return {
             ok: false,
             status: 'TOCTOU_RESCUE_REQUIRED',
             fulfill_result: fulfillRes,
-            error:
-              'Automated exec mutated pointer files. The contract stays CLAIMED with a renewed execution window. Restore the files (git stash / git checkout) and re-run, or deliver edits via structured_output.fixes instead of writing to the workspace.',
+            error: `Automated exec mutated pointer files. The contract stays CLAIMED with a renewed execution window. Restore the files (git stash / git checkout) and re-run, or deliver edits via ${deliveryChannelHint} instead of writing to the workspace.`,
           };
         }
 

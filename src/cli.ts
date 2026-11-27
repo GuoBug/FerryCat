@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ZodError } from 'zod';
-import { expandTilde, FerryCatEngine } from './engine.js';
+import { classifyThrownErrorRemediation, expandTilde, FerryCatEngine } from './engine.js';
 import { FerryCatDaemon } from './daemon.js';
 import { runDemo } from './demo.js';
 import { runInit } from './init.js';
@@ -61,7 +61,7 @@ Commands:
 
 Common Options:
   --agent <id>              Agent identity (overrides AGENT_NAME env var)
-  --id <contract_id>        Target contract ID (for verify/fulfill/release/extend/fail/inspect)
+  --id <contract_id>        Target contract ID (for verify/fulfill/apply/release/extend/fail/inspect)
   --file <path | ->         Read JSON payload from file path, or "-" for stdin pipe
   --help, -h                Show global help or subcommand help (e.g., ferrycat-cli worker --help)
   --version, -v             Print FerryCat version
@@ -106,14 +106,16 @@ Options:
 Examples:
   ferrycat-cli poll --agent workbuddy`,
 
-  verify: `Usage: ferrycat-cli verify --id <contract_id> [--agent <worker_id>]
+  verify: `Usage: ferrycat-cli verify --id <contract_id> [--agent <caller_id>] [--token <claim_token>]
 
-Read-only pre-flight check (ADR-0004): verifies whether on-disk pointer files still match the
-contract's dispatched SHA-256 baseline without mutating any database state.
+Read-only pre-flight and post-completion check (ADR-0004 / ADR-0006 / ADR-0007): verifies whether
+on-disk pointer files match the contract's dispatched SHA-256 baseline or committed post-mutation
+snapshot without mutating any database state.
 
 Options:
-  --id <contract_id>  Contract ID to verify (required)
-  --agent <id>        Optional caller agent identifier
+  --id <contract_id>    Contract ID to verify (required)
+  --agent <id>          Optional caller agent identifier
+  --token <claim_token> Optional exclusive lease token
 
 Examples:
   ferrycat-cli verify --id fc_1792754417178_48cca09f --agent workbuddy`,
@@ -194,7 +196,7 @@ Options:
 Examples:
   ferrycat-cli fail --id fc_123 --agent workbuddy --token <token> --reason "Missing compiler toolchain"`,
 
-  inspect: `Usage: ferrycat-cli inspect [--id <contract_id>] [--target <agent>] [--status <status>] [--limit <n>] [--format <table|json>] [--json] [--table]
+  inspect: `Usage: ferrycat-cli inspect [--id <contract_id>] [--target <agent>] [--status <status>] [--limit <n>] [--include-patch] [--format <table|json>] [--json] [--table]
 
 Read-only inspection of mesh contracts. Renders a concise table by default; pass --json for full JSON output.
 
@@ -203,6 +205,7 @@ Options:
   --target <agent>        Filter contracts assigned to target_agent
   --status <status>       SUBMITTED | CLAIMED | COMPLETED | POINTER_STALE | VALIDATION_FAILED | TIMED_OUT | FAILED | ACTIVE | ALL
   --limit <n>             Max records to return (1..100, default: 10)
+  --include-patch         Include raw git_patch and proposed_patch strings in JSON output
   --format <table|json>   Output format (default: table)
   --json                  Shorthand for --format=json (full raw JSON payload)
   --table                 Shorthand for --format=table
@@ -980,7 +983,11 @@ async function main(): Promise<void> {
   } catch (err) {
     console.error(
       JSON.stringify(
-        { ok: false, error: formatCliError(err, process.argv[2] ?? '') },
+        {
+          ok: false,
+          error: formatCliError(err, process.argv[2] ?? ''),
+          remediation: classifyThrownErrorRemediation(err),
+        },
         null,
         2
       )
@@ -1058,8 +1065,12 @@ async function main(): Promise<void> {
       }
       case 'apply': {
         engine = new FerryCatEngine();
-        output = engine.applyContractPatch(ApplyContractPatchSchema.parse(data));
-        console.log(JSON.stringify(output, null, 2));
+        const applyRes = engine.applyContractPatch(ApplyContractPatchSchema.parse(data));
+        output = applyRes;
+        console.log(JSON.stringify(applyRes, null, 2));
+        if (!applyRes.ok) {
+          process.exitCode = 1;
+        }
         break;
       }
       case 'inspect': {
@@ -1162,6 +1173,7 @@ async function main(): Promise<void> {
               agent_id: resolvedAgent,
               ...(pollRes.status ? { status: pollRes.status } : {}),
               ...(pollRes.stale_error ? { stale_error: pollRes.stale_error } : {}),
+              ...(pollRes.remediation ? { remediation: pollRes.remediation } : {}),
               message: pollRes.message ?? `No pending contracts for agent "${resolvedAgent}".`,
             };
             console.log(JSON.stringify(output, null, 2));
@@ -1281,7 +1293,11 @@ async function main(): Promise<void> {
   } catch (err) {
     console.error(
       JSON.stringify(
-        { ok: false, error: formatCliError(err, command) },
+        {
+          ok: false,
+          error: formatCliError(err, command),
+          remediation: classifyThrownErrorRemediation(err),
+        },
         null,
         2
       )

@@ -308,7 +308,7 @@ npx ferrycat inspect --target antigravity
 ### 2. Pre-Flight Verification (Auditing Before Mutation)
 Audit on-disk pointer file integrity against the contract's baseline SHA-256 before committing review work (ADR-0004), eliminating false-positive deliveries:
 ```bash
-npx ferrycat verify <CONTRACT_ID>
+npx ferrycat verify --id <CONTRACT_ID>
 ```
 
 ### 3. Local CI & Headless Worker Execution

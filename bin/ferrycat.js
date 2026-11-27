@@ -27,7 +27,10 @@ const CLI_SUBCOMMANDS = new Set([
 ]);
 
 const firstArg = process.argv[2];
-const isCli = Boolean(firstArg && CLI_SUBCOMMANDS.has(firstArg));
+const secondArg = process.argv[3];
+const isCli =
+  Boolean(firstArg && CLI_SUBCOMMANDS.has(firstArg)) ||
+  Boolean(firstArg === 'help' && secondArg && CLI_SUBCOMMANDS.has(secondArg));
 const targetPath = fileURLToPath(
   new URL(isCli ? '../dist/cli.js' : '../dist/index.js', import.meta.url)
 );

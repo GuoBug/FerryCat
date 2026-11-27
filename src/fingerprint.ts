@@ -7,13 +7,13 @@ import type { ArtifactPointer, FileFingerprint, FilePointerInput } from './types
 export { MAX_GIT_PATCH_BYTES };
 
 const SENSITIVE_PATTERNS: RegExp[] = [
-  /(^|[\\/])\.env(\..+)?$/i,
+  /(^|[\\/])\.env(\..*)?$/i,
   /\.(pem|key|p12|pfx)$/i,
   /(^|[\\/])id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/i,
   /credentials/i,
   /secret/i,
   /(^|[\\/])\.(npmrc|pypirc|netrc)$/i,
-  /(^|[\\/])\.git[\\/]config$/i,
+  /(^|[\\/])\.git([\\/]|$)/i,
 ];
 
 export class SecurityPolicyError extends Error {
@@ -23,7 +23,35 @@ export class SecurityPolicyError extends Error {
   }
 }
 
+export function canonicalPointerKey(rawPath: string): string {
+  const norm = normalizeRelPointerPath(rawPath);
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function assertCleanPathSegments(rawPath: string, label: string): void {
+  if (/[\x00-\x1f\x7f]/.test(rawPath)) {
+    throw new SecurityPolicyError(
+      `${label} rejected: path contains NUL or control characters.`
+    );
+  }
+  const normalized = rawPath.replace(/\\/g, '/');
+  for (const seg of normalized.split('/')) {
+    if (!seg || seg === '.' || seg === '..') continue;
+    if (seg.endsWith('.') || seg.endsWith(' ')) {
+      throw new SecurityPolicyError(
+        `${label} rejected: path segment "${seg}" in "${rawPath}" has trailing dot or space (Win32 normalization hazard).`
+      );
+    }
+    if (seg.includes(':')) {
+      throw new SecurityPolicyError(
+        `${label} rejected: path segment "${seg}" in "${rawPath}" contains colon / NTFS stream syntax.`
+      );
+    }
+  }
+}
+
 export function assertSafePointerPath(workspaceRoot: string, rawPath: string): string {
+  assertCleanPathSegments(rawPath, 'Pointer');
   const normalizedRaw = rawPath.replace(/\\/g, '/');
   for (const pattern of SENSITIVE_PATTERNS) {
     if (pattern.test(normalizedRaw) || pattern.test(path.basename(normalizedRaw))) {
@@ -121,12 +149,12 @@ export function computeFullFileSha256(buffer: Buffer): string {
  * are not falsely blocked. Note: this checks diff header target paths, not patch body content.
  */
 const PATCH_HEADER_SENSITIVE_PATTERNS: RegExp[] = [
-  /(^|[\\/])\.env(\..+)?$/i,
+  /(^|[\\/])\.env(\..*)?$/i,
   /\.(pem|key|p12|pfx)$/i,
   /(^|[\\/])id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/i,
   /(^|[\\/])(credentials|secrets?)(\.(json|ya?ml|toml|ini|conf|env|txt))?$/i,
   /(^|[\\/])\.(npmrc|pypirc|netrc)$/i,
-  /(^|[\\/])\.git[\\/]config$/i,
+  /(^|[\\/])\.git([\\/]|$)/i,
 ];
 
 function unquoteGitPath(raw: string): string {
@@ -139,22 +167,41 @@ function unquoteGitPath(raw: string): string {
         const next = inner[i + 1];
         if (next >= '0' && next <= '7') {
           const octal = inner.slice(i + 1, i + 4).match(/^[0-7]{1,3}/)?.[0] ?? next;
-          bytes.push(parseInt(octal, 8));
+          bytes.push(parseInt(octal, 8) & 0xff);
           i += octal.length;
           continue;
         }
         i += 1;
-        if (next === 'n') bytes.push(0x0a);
+        if (next === 'a') bytes.push(0x07);
+        else if (next === 'b') bytes.push(0x08);
+        else if (next === 'f') bytes.push(0x0c);
+        else if (next === 'n') bytes.push(0x0a);
         else if (next === 'r') bytes.push(0x0d);
         else if (next === 't') bytes.push(0x09);
+        else if (next === 'v') bytes.push(0x0b);
         else if (next === '\\') bytes.push(0x5c);
         else if (next === '"') bytes.push(0x22);
-        else bytes.push(...Buffer.from(next, 'utf8'));
+        else {
+          throw new SecurityPolicyError(
+            `Git patch rejected: unsupported escape sequence "\\${next}" in quoted diff path.`
+          );
+        }
       } else {
         bytes.push(...Buffer.from(inner[i], 'utf8'));
       }
     }
-    return Buffer.from(bytes).toString('utf8');
+    const decoded = Buffer.from(bytes).toString('utf8');
+    if (/[\x00-\x1f\x7f]/.test(decoded)) {
+      throw new SecurityPolicyError(
+        'Git patch rejected: decoded quoted diff path contains NUL or control characters.'
+      );
+    }
+    return decoded;
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new SecurityPolicyError(
+      'Git patch rejected: diff header path contains NUL or control characters.'
+    );
   }
   return trimmed;
 }
@@ -192,15 +239,17 @@ export function normalizeRelPointerPath(rawPath: string): string {
     .replace(/^(\.\/)+/, '');
 }
 
-function assertSafePatchRelPath(rawPath: string): string {
+function assertSafePatchRelPath(rawPath: string): { path: string; hadAbPrefix: boolean } {
   const cleaned = unquoteGitPath(rawPath).replace(/\\/g, '/');
   if (!cleaned || cleaned === '/dev/null' || cleaned === 'dev/null') {
-    return '';
+    return { path: '', hadAbPrefix: true };
   }
+  const hadAbPrefix = /^[ab]\//.test(cleaned);
   const stripped = cleaned.replace(/^[ab]\//, '').replace(/^(\.\/)+/, '');
   if (!stripped || stripped === '/dev/null') {
-    return '';
+    return { path: '', hadAbPrefix };
   }
+  assertCleanPathSegments(stripped, 'Git patch');
   if (
     stripped.startsWith('/') ||
     /^[A-Za-z]:/.test(stripped) ||
@@ -217,16 +266,47 @@ function assertSafePatchRelPath(rawPath: string): string {
       );
     }
   }
-  return stripped;
+  return { path: stripped, hadAbPrefix };
 }
 
 interface GitPatchFileBlock {
   paths: string[];
   hunks: number;
   changedLines: number;
+  hasGitHeader: boolean;
+  gitHeaderPaths: string[];
+  oldPath: string | null;
+  newPath: string | null;
   oldIsDevNull: boolean;
   newIsDevNull: boolean;
-  hasSymlinkMode: boolean;
+  seenMinusHeader: boolean;
+  seenPlusHeader: boolean;
+  isRename: boolean;
+  isCopy: boolean;
+  hasNonAbHeaderPrefix: boolean;
+  invalidModeLine: string | null;
+  hasBinaryPatch: boolean;
+}
+
+function createEmptyPatchBlock(hasGitHeader: boolean = false): GitPatchFileBlock {
+  return {
+    paths: [],
+    hunks: 0,
+    changedLines: 0,
+    hasGitHeader,
+    gitHeaderPaths: [],
+    oldPath: null,
+    newPath: null,
+    oldIsDevNull: false,
+    newIsDevNull: false,
+    seenMinusHeader: false,
+    seenPlusHeader: false,
+    isRename: false,
+    isCopy: false,
+    hasNonAbHeaderPrefix: false,
+    invalidModeLine: null,
+    hasBinaryPatch: false,
+  };
 }
 
 /**
@@ -259,23 +339,28 @@ function parseGitPatchBlocks(gitPatch: string): {
       inHunk = false;
       oldRemaining = 0;
       newRemaining = 0;
-      const block: GitPatchFileBlock = {
-        paths: [],
-        hunks: 0,
-        changedLines: 0,
-        oldIsDevNull: false,
-        newIsDevNull: false,
-        hasSymlinkMode: false,
-      };
+      const block = createEmptyPatchBlock(true);
       blocks.push(block);
       current = block;
-      for (const part of parseDiffGitHeaderPaths(line.slice('diff --git '.length).trim())) {
-        const safe = assertSafePatchRelPath(part);
-        if (safe) {
-          block.paths.push(safe);
-          touched.add(safe);
-        }
+      const parts = parseDiffGitHeaderPaths(line.slice('diff --git '.length).trim());
+      if (parts.length !== 2) {
+        throw new Error(
+          `MALFORMED_PATCH_HEADER: cannot parse two file paths from "${line.slice(0, 80)}" (FC-202).`
+        );
       }
+      parts.forEach((part, idx) => {
+        const res = assertSafePatchRelPath(part);
+        if (!res.hadAbPrefix) {
+          block.hasNonAbHeaderPrefix = true;
+        }
+        if (res.path) {
+          block.paths.push(res.path);
+          block.gitHeaderPaths.push(res.path);
+          touched.add(res.path);
+          if (idx === 0) block.oldPath = res.path;
+          if (idx === 1) block.newPath = res.path;
+        }
+      });
       continue;
     }
 
@@ -295,13 +380,52 @@ function parseGitPatchBlocks(gitPatch: string): {
       continue;
     }
 
-    if (
-      current !== null &&
-      (/^(?:new|old|deleted) file mode 120000\b/.test(line) ||
-        /^index [0-9a-f]+\.\.[0-9a-f]+ 120000\b/.test(line))
-    ) {
-      current.hasSymlinkMode = true;
+    if (line === 'GIT binary patch' || /^Binary files .* differ$/.test(line)) {
+      hasDiffHeader = true;
+      if (current === null) {
+        current = createEmptyPatchBlock(false);
+        blocks.push(current);
+      }
+      current.hasBinaryPatch = true;
       continue;
+    }
+
+    if (current !== null) {
+      const modeHeaderMatch = /^(?:old|new|deleted)(?: file)? mode\b(.*)$/.exec(line);
+      if (modeHeaderMatch) {
+        const modeVal = modeHeaderMatch[1].trim();
+        if (modeVal !== '100644' && modeVal !== '100755') {
+          current.invalidModeLine = line;
+        }
+        continue;
+      }
+      const indexModeMatch = /^index [0-9a-f]+\.\.[0-9a-f]+\s+(\S+)\s*$/.exec(line);
+      if (indexModeMatch) {
+        const idxMode = indexModeMatch[1].trim();
+        if (idxMode !== '100644' && idxMode !== '100755') {
+          current.invalidModeLine = line;
+        }
+        continue;
+      }
+
+      const renameCopyMatch = /^(rename|copy) (from|to) (.*)$/.exec(line);
+      if (renameCopyMatch) {
+        const [, kind, dir, rawRest] = renameCopyMatch;
+        if (rawRest.trim().startsWith('"') && !/^"((?:[^"\\]|\\.)*)"$/.test(rawRest.trim())) {
+          throw new Error(`MALFORMED_PATCH_HEADER: unclosed quote in "${line.slice(0, 80)}".`);
+        }
+        const res = assertSafePatchRelPath(rawRest.trim());
+        if (!res.path) {
+          throw new Error(`MALFORMED_PATCH_HEADER: empty path in "${line.slice(0, 80)}".`);
+        }
+        if (kind === 'rename') current.isRename = true;
+        if (kind === 'copy') current.isCopy = true;
+        if (dir === 'from') current.oldPath = res.path;
+        if (dir === 'to') current.newPath = res.path;
+        current.paths.push(res.path);
+        touched.add(res.path);
+        continue;
+      }
     }
 
     if (line.startsWith('@@')) {
@@ -313,14 +437,7 @@ function parseGitPatchBlocks(gitPatch: string): {
       }
       hasDiffHeader = true;
       if (current === null) {
-        current = {
-          paths: [],
-          hunks: 0,
-          changedLines: 0,
-          oldIsDevNull: false,
-          newIsDevNull: false,
-          hasSymlinkMode: false,
-        };
+        current = createEmptyPatchBlock(false);
         blocks.push(current);
       }
       oldRemaining = match[2] === undefined ? 1 : Number(match[2]);
@@ -334,29 +451,60 @@ function parseGitPatchBlocks(gitPatch: string): {
       hasDiffHeader = true;
       // A fresh `--- ` after a completed file block starts a new block (diff without `diff --git`)
       if (current === null || (line.startsWith('--- ') && current.hunks > 0)) {
-        current = {
-          paths: [],
-          hunks: 0,
-          changedLines: 0,
-          oldIsDevNull: false,
-          newIsDevNull: false,
-          hasSymlinkMode: false,
-        };
+        current = createEmptyPatchBlock(false);
         blocks.push(current);
       }
+      if (line.startsWith('--- ')) {
+        if (current.seenMinusHeader) {
+          throw new Error(
+            `MALFORMED_PATCH_HEADER: duplicate "--- " header in diff block ("${line.slice(0, 60)}").`
+          );
+        }
+        current.seenMinusHeader = true;
+      } else {
+        if (current.seenPlusHeader) {
+          throw new Error(
+            `MALFORMED_PATCH_HEADER: duplicate "+++ " header in diff block ("${line.slice(0, 60)}").`
+          );
+        }
+        current.seenPlusHeader = true;
+      }
+
       const afterPrefix = line.slice(4).trim();
-      const rawTarget = afterPrefix.startsWith('"')
-        ? (afterPrefix.match(/^"((?:[^"\\]|\\.)*)"/)?.[0] ?? afterPrefix.split('\t')[0].trim())
-        : afterPrefix.split('\t')[0].trim();
+      let rawTarget: string;
+      if (afterPrefix.startsWith('"')) {
+        const quotedMatch = /^"((?:[^"\\]|\\.)*)"(?:\s.*)?$/.exec(afterPrefix);
+        if (!quotedMatch) {
+          throw new Error(
+            `MALFORMED_PATCH_HEADER: unclosed quoted path in "${line.slice(0, 80)}".`
+          );
+        }
+        rawTarget = `"${quotedMatch[1]}"`;
+      } else {
+        const beforeTab = afterPrefix.split('\t')[0].trim();
+        // Match git/apply.c: traditional unquoted headers terminate at the first space unless
+        // `diff --git` already established an exact space-containing filename for this block.
+        const strippedCandidate = beforeTab.replace(/^[ab]\//, '').replace(/^(\.\/)+/, '');
+        const matchesGitHeader =
+          current.hasGitHeader && current.gitHeaderPaths.includes(strippedCandidate);
+        rawTarget = matchesGitHeader ? beforeTab : beforeTab.split(/\s+/)[0];
+      }
+
       const unquoted = unquoteGitPath(rawTarget).replace(/\\/g, '/').trim();
       if (unquoted === '/dev/null' || unquoted === 'dev/null') {
         if (line.startsWith('--- ')) current.oldIsDevNull = true;
         if (line.startsWith('+++ ')) current.newIsDevNull = true;
-      }
-      const safe = assertSafePatchRelPath(rawTarget);
-      if (safe) {
-        current.paths.push(safe);
-        touched.add(safe);
+      } else {
+        const res = assertSafePatchRelPath(rawTarget);
+        if (!res.hadAbPrefix) {
+          current.hasNonAbHeaderPrefix = true;
+        }
+        if (res.path) {
+          current.paths.push(res.path);
+          touched.add(res.path);
+          if (line.startsWith('--- ')) current.oldPath = res.path;
+          if (line.startsWith('+++ ')) current.newPath = res.path;
+        }
       }
       continue;
     }
@@ -404,16 +552,34 @@ export function assertSafeGitPatch(
 
   const { blocks, touched, hasDiffHeader } = parseGitPatchBlocks(gitPatch);
 
-  if (!hasDiffHeader || touched.size === 0) {
+  if (!hasDiffHeader || touched.size === 0 || blocks.length === 0) {
     throw new Error(
       'NOT_A_UNIFIED_DIFF: git_patch must be a valid unified diff containing at least one file diff header (diff --git / --- / +++) (FC-202).'
     );
   }
 
+  for (const block of blocks) {
+    if (block.invalidModeLine !== null) {
+      throw new SecurityPolicyError(
+        `Git patch rejected: non-regular file mode in "${block.invalidModeLine.slice(0, 80)}" is forbidden (only 100644 and 100755 are allowed).`
+      );
+    }
+    if (block.hasBinaryPatch) {
+      throw new Error(
+        `BINARY_PATCH_UNSUPPORTED: binary diff block [${block.paths.join(', ') || 'unknown'}] is not supported; use UTF-8 text unified diffs only.`
+      );
+    }
+    if (block.paths.length === 0) {
+      throw new Error(
+        'MALFORMED_PATCH_HEADER: diff block is missing valid target file headers (FC-202).'
+      );
+    }
+  }
+
   // R1: a header-only patch names files without carrying any diff content. Reject it so
   // `SELF_CONTAINED` can never be unlocked by a patch the reviewer cannot actually read.
   const headerOnly = Array.from(
-    new Set(blocks.filter((b) => b.paths.length > 0 && b.hunks === 0).flatMap((b) => b.paths))
+    new Set(blocks.filter((b) => b.hunks === 0).flatMap((b) => b.paths))
   );
   if (headerOnly.length > 0) {
     throw new Error(
@@ -424,7 +590,7 @@ export function assertSafeGitPatch(
   const contentless = Array.from(
     new Set(
       blocks
-        .filter((b) => b.paths.length > 0 && b.hunks > 0 && b.changedLines === 0)
+        .filter((b) => b.hunks > 0 && b.changedLines === 0)
         .flatMap((b) => b.paths)
     )
   );
@@ -435,11 +601,12 @@ export function assertSafeGitPatch(
   }
 
   if (requiredPointers && requiredPointers.length > 0) {
+    const touchedKeys = new Set(Array.from(touched).map((t) => canonicalPointerKey(t)));
     const missingPointers: string[] = [];
     for (const ptr of requiredPointers) {
       const rawPtr = typeof ptr === 'string' ? ptr : ptr.path;
       const normPtr = normalizeRelPointerPath(rawPtr);
-      if (normPtr && !touched.has(normPtr)) {
+      if (normPtr && !touchedKeys.has(canonicalPointerKey(normPtr))) {
         missingPointers.push(normPtr);
       }
     }
@@ -459,12 +626,11 @@ export function assertSafeGitPatch(
 
 /**
  * Validates a worker-submitted `proposed_patch` for `write_mode: 'proposal'` contracts (ADR-0007):
- *  - Reuses `assertSafeGitPatch` (non-empty UTF-8, no null bytes, <= 512KB, stateful hunk & content validation)
- *  - Blocks git symlink file modes (`120000`) to prevent patch-based symlink creation escapes
- *  - Enforces `assertSafePointerPath(workspaceRoot, p)` on EVERY path in `touchedPaths` (covering
- *    sensitive file blacklists, workspace escapes, and physical symlink / ancestor-junction guards)
- *  - Verifies that every modified/deleted existing file (`!oldIsDevNull`) was locked in `declaredPointers`
- *    so `applyContractPatch` always has an authoritative baseline SHA-256 to check against drift
+ *  - Reuses `assertSafeGitPatch` (non-empty UTF-8, no null bytes, <= 512KB, regular file mode allowlist, hunk & content validation)
+ *  - Requires standard `a/` and `b/` `-p1` prefixes on diff headers so `git apply` path resolution cannot shift components
+ *  - Enforces header consistency (`oldPath` vs `newPath`, `rename`/`copy` semantics)
+ *  - Enforces `assertSafePointerPath(workspaceRoot, p)` on EVERY path in `touchedPaths`
+ *  - Verifies that every modified/deleted existing file was locked in `declaredPointers`
  */
 export function assertSafeProposalPatch(
   workspaceRoot: string,
@@ -481,14 +647,6 @@ export function assertSafeProposalPatch(
   const baseInfo = assertSafeGitPatch(proposedPatch);
   const { blocks } = parseGitPatchBlocks(proposedPatch);
 
-  for (const block of blocks) {
-    if (block.hasSymlinkMode) {
-      throw new SecurityPolicyError(
-        `Proposed patch rejected: git symlink file mode (120000) is forbidden for [${block.paths.join(', ')}] (ADR-0007).`
-      );
-    }
-  }
-
   for (const relPath of baseInfo.touchedPaths) {
     assertSafePointerPath(workspaceRoot, relPath);
   }
@@ -498,25 +656,64 @@ export function assertSafeProposalPatch(
   const modifiedExistingSet = new Set<string>();
 
   for (const block of blocks) {
-    const uniqueBlockPaths = Array.from(new Set(block.paths));
+    if (block.hasNonAbHeaderPrefix) {
+      throw new Error(
+        `INVALID_PATCH_PREFIX: proposed_patch file headers for [${block.paths.join(', ')}] must use standard "a/" and "b/" prefixes for deterministic git apply resolution (ADR-0007).`
+      );
+    }
+    if (!block.hasGitHeader && (!block.seenMinusHeader || !block.seenPlusHeader)) {
+      throw new Error(
+        `MALFORMED_PATCH_HEADER: traditional unified diff block [${block.paths.join(', ')}] must include both "--- " and "+++ " headers.`
+      );
+    }
+
+    if (block.oldIsDevNull && block.newIsDevNull) {
+      throw new Error('MALFORMED_PATCH_HEADER: both old and new paths in diff block are /dev/null.');
+    }
+
     if (block.oldIsDevNull && !block.newIsDevNull) {
-      for (const p of uniqueBlockPaths) createdSet.add(p);
-    } else if (!block.oldIsDevNull && block.newIsDevNull) {
-      for (const p of uniqueBlockPaths) {
-        deletedSet.add(p);
-        modifiedExistingSet.add(p);
+      if (!block.newPath) {
+        throw new Error('MALFORMED_PATCH_HEADER: new-file diff block is missing "+++ b/<path>".');
       }
+      createdSet.add(block.newPath);
+    } else if (!block.oldIsDevNull && block.newIsDevNull) {
+      if (!block.oldPath) {
+        throw new Error('MALFORMED_PATCH_HEADER: deleted-file diff block is missing "--- a/<path>".');
+      }
+      deletedSet.add(block.oldPath);
+      modifiedExistingSet.add(block.oldPath);
+    } else if (block.isRename) {
+      if (!block.oldPath || !block.newPath) {
+        throw new Error('MALFORMED_PATCH_HEADER: rename diff block is missing source or destination path.');
+      }
+      deletedSet.add(block.oldPath);
+      modifiedExistingSet.add(block.oldPath);
+      createdSet.add(block.newPath);
+    } else if (block.isCopy) {
+      if (!block.oldPath || !block.newPath) {
+        throw new Error('MALFORMED_PATCH_HEADER: copy diff block is missing source or destination path.');
+      }
+      modifiedExistingSet.add(block.oldPath);
+      createdSet.add(block.newPath);
     } else {
-      for (const p of uniqueBlockPaths) modifiedExistingSet.add(p);
+      if (!block.oldPath || !block.newPath) {
+        throw new Error('MALFORMED_PATCH_HEADER: modification diff block is missing old or new path.');
+      }
+      if (canonicalPointerKey(block.oldPath) !== canonicalPointerKey(block.newPath)) {
+        throw new Error(
+          `INCONSISTENT_PATCH_HEADERS: diff block has mismatched old/new paths "${block.oldPath}" vs "${block.newPath}" without explicit rename/copy headers.`
+        );
+      }
+      modifiedExistingSet.add(block.oldPath);
     }
   }
 
-  if (declaredPointers && declaredPointers.length > 0) {
-    const declaredNormSet = new Set(
-      declaredPointers.map((ptr) => normalizeRelPointerPath(typeof ptr === 'string' ? ptr : ptr.path))
+  if (declaredPointers !== undefined) {
+    const declaredKeySet = new Set(
+      declaredPointers.map((ptr) => canonicalPointerKey(typeof ptr === 'string' ? ptr : ptr.path))
     );
     const undeclaredExisting = Array.from(modifiedExistingSet).filter(
-      (p) => !declaredNormSet.has(normalizeRelPointerPath(p))
+      (p) => !declaredKeySet.has(canonicalPointerKey(p))
     );
     if (undeclaredExisting.length > 0) {
       throw new Error(
@@ -803,6 +1000,9 @@ export function verifyCommittedMutationSnapshot(
 } {
   const dirtyFiles: PointerDriftItem[] = [];
   for (const [rawPath, committedSha] of Object.entries(verifiedShaMap)) {
+    if (rawPath.startsWith('__') && rawPath.endsWith('__')) {
+      continue;
+    }
     let absPath: string;
     try {
       absPath = assertSafePointerPath(workspaceRoot, rawPath);

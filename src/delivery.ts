@@ -166,12 +166,27 @@ export function parseExecDelivery(stdout: string, mode: DeliveryMode = 'auto'): 
     }
     const hasSummary = typeof whole.result_summary === 'string' && whole.result_summary.trim() !== '';
     const hasStructured = isPlainObject(whole.structured_output);
-    if (hasSummary || hasStructured) {
+    const hasProposedPatch =
+      typeof whole.proposed_patch === 'string' && whole.proposed_patch.trim() !== '';
+    const legacyArtifacts =
+      Array.isArray(whole.artifacts_pointers) &&
+      whole.artifacts_pointers.every(
+        (a) =>
+          isPlainObject(a) &&
+          typeof a.path === 'string' &&
+          typeof a.description === 'string' &&
+          Object.keys(a).every((k) => k === 'path' || k === 'description')
+      )
+        ? (whole.artifacts_pointers as Array<{ path: string; description: string }>)
+        : undefined;
+    if (hasSummary || hasStructured || hasProposedPatch) {
       return {
         ok: true,
         source: 'LEGACY_KEYS',
         result_summary: hasSummary ? (whole.result_summary as string) : undefined,
         structured_output: hasStructured ? (whole.structured_output as Record<string, unknown>) : undefined,
+        ...(legacyArtifacts ? { artifacts_pointers: legacyArtifacts } : {}),
+        ...(hasProposedPatch ? { proposed_patch: whole.proposed_patch as string } : {}),
         warnings,
       };
     }
