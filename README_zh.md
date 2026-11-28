@@ -227,13 +227,14 @@ Sandbox: C:\Users\...\Temp\ferrycat-demo-c5iK6V
 
 | 选项 | 作用 |
 | :--- | :--- |
+| `--proposal` | 运行 5 步零改盘补丁提案 + 基线防漂移锁原子 `git apply` 演练（ADR-0007） |
 | `--json` | 输出结构化结果，便于 CI 或上游脚本断言 |
 | `--keep` | 保留沙箱目录并打印路径，方便用 `sqlite3` 手动 inspect 生成的表 |
 | `--no-color` | 关闭 ANSI 颜色（非 TTY 或设置 `NO_COLOR` 时自动关闭） |
 
 ### 1. 推荐：零配置免安装挂载 (npx)
 
-无需手动克隆仓库或本地编译。推荐直接运行 `npx ferrycat init --yes` 自动探测本机已安装的 IDE 宿主（Antigravity、WorkBuddy、Cursor、VS Code、Windsurf、Claude Desktop、Claude Code）并安全合并注入配置（自带原文件备份与 JSONC 注释保护），或在各 IDE 宿主的 MCP 配置文件中手动声明（基于全局或 `npx -y ferrycat`）：
+无需手动克隆仓库或本地编译。推荐直接运行 `npx ferrycat init --yes`（或按角色裁剪注入：`--client antigravity --role requester` / `--client workbuddy --role worker`，ADR-0007）自动探测本机已安装的 IDE 宿主（Antigravity、WorkBuddy、Cursor、VS Code、Windsurf、Claude Desktop、Claude Code）并安全合并注入配置（自带原文件备份与 JSONC 注释保护），或在各 IDE 宿主的 MCP 配置文件中手动声明（基于全局或 `npx -y ferrycat`）：
 
 #### Antigravity 宿主配置
 编辑 `%USERPROFILE%\.gemini\antigravity\mcp_config.json`（macOS/Linux 为 `~/.gemini/antigravity/mcp_config.json`）：

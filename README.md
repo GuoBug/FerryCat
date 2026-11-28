@@ -231,13 +231,14 @@ Sandbox: /tmp/ferrycat-demo-c5iK6V
 
 | Option | Effect |
 | :--- | :--- |
+| `--proposal` | Run the 5-step zero-write patch proposal + baseline-locked `git apply` walkthrough (ADR-0007) |
 | `--json` | Emit a structured result for CI / upstream assertions |
 | `--keep` | Keep the sandbox and print its path for manual `sqlite3` inspection |
 | `--no-color` | Disable ANSI colors (auto-off when not a TTY or `NO_COLOR` is set) |
 
 ### 1. Recommended: Zero-Install MCP Mounting (via npx)
 
-No local clone or manual compilation required. Run `npx ferrycat init --yes` to auto-detect installed hosts (Antigravity, WorkBuddy, Cursor, VS Code, Windsurf, Claude Desktop, Claude Code) and safely merge the `ferrycat` server entry (with backup and JSONC protection), or mount manually into your IDE's MCP configuration using `npx -y ferrycat`:
+No local clone or manual compilation required. Run `npx ferrycat init --yes` (or scope per host with `--client antigravity --role requester` / `--client workbuddy --role worker`, ADR-0007) to auto-detect installed hosts (Antigravity, WorkBuddy, Cursor, VS Code, Windsurf, Claude Desktop, Claude Code) and safely merge the `ferrycat` server entry (with backup and JSONC protection), or mount manually into your IDE's MCP configuration using `npx -y ferrycat`:
 
 #### Antigravity Configuration
 Edit `%USERPROFILE%\.gemini\antigravity\mcp_config.json` (or `~/.gemini/antigravity/mcp_config.json` on macOS/Linux):

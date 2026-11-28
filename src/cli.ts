@@ -30,9 +30,9 @@ function loadPackageVersion(): string {
   try {
     const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    return pkg.version ?? '0.3.0';
+    return pkg.version ?? '0.6.0';
   } catch {
-    return '0.3.0';
+    return '0.6.0';
   }
 }
 
@@ -265,29 +265,32 @@ Examples:
   ferrycat-cli daemon --agent workbuddy --once
   ferrycat-cli daemon --status`,
 
-  demo: `Usage: ferrycat-cli demo [--json] [--keep] [--no-color]
+  demo: `Usage: ferrycat-cli demo [--proposal] [--json] [--keep] [--no-color]
 
-Runs a complete contract lifecycle (dispatch -> claim -> supervised execution -> TOCTOU
-re-verification -> COMPLETED) inside an isolated temporary sandbox. Nothing outside the
+Runs a complete contract lifecycle inside an isolated temporary sandbox. Nothing outside the
 sandbox is read or written: no MCP configuration, no daemon, no existing mesh.db.
 
-This is the fastest way to see what FerryCat actually does before wiring it into an IDE.
+Default mode runs a 4-step read-only code_review handoff (ADR-0004). Pass --proposal to run a
+5-step zero-write patch proposal -> dry-run baseline lock -> atomic git apply walkthrough (ADR-0007).
 
 Options:
+  --proposal                Run the ADR-0007 write_mode="proposal" + git apply walkthrough (5 steps)
   --json                    Emit the structured demo result instead of the terminal story
   --keep                    Keep the sandbox directory and print its path for manual inspection
   --no-color                Disable ANSI colors (auto-disabled when not a TTY or NO_COLOR is set)
 
 Examples:
   ferrycat-cli demo
+  ferrycat-cli demo --proposal
   ferrycat-cli demo --json
   ferrycat-cli demo --keep`,
 
-  init: `Usage: ferrycat-cli init [--client <id>]... [--agent <name>] [--config-path <file>] [--local] [--yes] [--dry-run] [--force] [--list] [--server-name <key>] [--json]
+  init: `Usage: ferrycat-cli init [--client <id>]... [--agent <name>] [--role <full|requester|worker>] [--config-path <file>] [--local] [--yes] [--dry-run] [--force] [--list] [--server-name <key>] [--json]
 
 Detects locally installed MCP hosts and merges a "ferrycat" stdio server entry
 ({"command":"npx","args":["-y","ferrycat"],"env":{"AGENT_NAME":"<host>"}}) into each host's
 MCP config file. Each host gets its own AGENT_NAME so contracts can be routed between them.
+Optionally pass --role to inject FERRYCAT_ROLE (ADR-0007) and trim exposed MCP tools per host.
 
 Supported hosts (--client ids):
   antigravity     ~/.gemini/antigravity/mcp_config.json
@@ -308,6 +311,7 @@ Options:
   --client <id>         Only configure these hosts (repeatable or comma-separated). Hosts that
                         are not detected are configured only when named explicitly.
   --agent <name>        Override AGENT_NAME for all selected hosts (default: the host id)
+  --role <role>         Inject FERRYCAT_ROLE ("full", "requester", or "worker") into server env (ADR-0007)
   --config-path <file>  Override target config file path (requires a single --client)
   --local               Point at this checkout's local dist/index.js instead of npx -y ferrycat
   --yes, -y             Apply without per-host confirmation
@@ -320,7 +324,8 @@ Options:
 Examples:
   ferrycat-cli init
   ferrycat-cli init --list
-  ferrycat-cli init --client workbuddy --client antigravity --yes
+  ferrycat-cli init --client antigravity --role requester --yes
+  ferrycat-cli init --client workbuddy --role worker --yes
   ferrycat-cli init --client cursor --agent cursor-reviewer --dry-run`,
 };
 
@@ -554,6 +559,16 @@ function parseArgs(argv: string[]): ParsedCliArgs {
       flagOverrides.once = true;
     } else if (token === '--keep') {
       flagOverrides.keep = true;
+    } else if (token === '--proposal') {
+      flagOverrides.proposal = true;
+    } else if (token === '--role') {
+      const roleVal = requireFlagValue('--role', rest[++i]).trim();
+      if (roleVal !== 'full' && roleVal !== 'requester' && roleVal !== 'worker') {
+        throw new Error(
+          `Invalid --role "${roleVal}": expected one of "full", "requester", or "worker" (ADR-0007).`
+        );
+      }
+      flagOverrides.role = roleVal;
     } else if (token === '--no-color') {
       flagOverrides.color = false;
     } else if (token === '--interval') {
@@ -1253,6 +1268,7 @@ async function main(): Promise<void> {
         const initResult = await runInit({
           clients: data.clients as string[] | undefined,
           agent: data.agent_id as string | undefined,
+          role: data.role as 'full' | 'requester' | 'worker' | undefined,
           serverName,
           configPath: data.config_path as string | undefined,
           local: Boolean(data.local),
@@ -1273,6 +1289,7 @@ async function main(): Promise<void> {
       }
       case 'demo': {
         const demoResult = await runDemo({
+          proposal: Boolean(data.proposal),
           json: parsed.format === 'json',
           keep: Boolean(data.keep),
           color: data.color as boolean | undefined,

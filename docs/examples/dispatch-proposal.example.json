@@ -1,0 +1,13 @@
+{
+  "requester_agent": "antigravity",
+  "target_agent": "workbuddy",
+  "task_type": "implementation",
+  "write_mode": "proposal",
+  "title": "Fix loose equality guard in src/calc.ts via zero-write patch proposal",
+  "context_summary": "Inspect src/calc.ts without editing files on disk. Deliver a unified git diff in proposed_patch replacing loose equality with strict === so the requester can verify the baseline SHA-256 lock and apply atomically.",
+  "workspace_root": "/absolute/path/to/your/repo",
+  "pointers": [
+    { "path": "src/calc.ts", "line_range": [5, 10] }
+  ],
+  "exec_ttl_sec": 300
+}

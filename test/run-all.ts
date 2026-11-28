@@ -2465,7 +2465,7 @@ async function test15_DemoSandboxSimulation(): Promise<void> {
 
   const demoHelpRes = await execCli(['demo', '--help']);
   assert.strictEqual(demoHelpRes.code, 0, demoHelpRes.stderr);
-  for (const flag of ['--json', '--keep', '--no-color']) {
+  for (const flag of ['--proposal', '--json', '--keep', '--no-color']) {
     assert.ok(demoHelpRes.stdout.includes(flag), `demo --help must document ${flag}`);
   }
 
@@ -2537,6 +2537,29 @@ async function test15_DemoSandboxSimulation(): Promise<void> {
   console.log(
     '  PASS [15F - CLI Wiring]: help tree documents demo; `demo --json` parses to a COMPLETED contract; wrapper still routes bare/--help/--version to the MCP server.'
   );
+
+  // 15G: --proposal mode runs the 5-step ADR-0007 zero-write proposal + atomic git apply walkthrough
+  const propDemoRun = await runDemo({ proposal: true, json: true, keep: true, execDelayMs: 0 });
+  try {
+    assert.strictEqual(propDemoRun.ok, true, 'proposal demo must report ok=true');
+    assert.strictEqual(propDemoRun.mode, 'proposal');
+    assert.strictEqual(propDemoRun.status, 'COMPLETED');
+    assert.strictEqual(propDemoRun.proposal_applied, true);
+    assert.strictEqual(propDemoRun.proposed_patch_sha256?.length, 64);
+    assert.strictEqual(propDemoRun.steps.length, 5, 'proposal demo must expose 5 lifecycle steps');
+    const patchedCalc = fs.readFileSync(path.join(propDemoRun.sandbox, 'src', 'calc.ts'), 'utf8');
+    assert.ok(patchedCalc.includes('if (b === 0)'), 'proposal demo must apply strict === fix to sandbox calc.ts');
+  } finally {
+    fs.rmSync(propDemoRun.sandbox, { recursive: true, force: true });
+  }
+  const cliPropDemoRes = await execCli(['demo', '--proposal', '--json']);
+  assert.strictEqual(cliPropDemoRes.code, 0, cliPropDemoRes.stderr);
+  const cliPropDemoJson = JSON.parse(cliPropDemoRes.stdout) as { ok: boolean; mode: string; proposal_applied: boolean; steps: unknown[] };
+  assert.strictEqual(cliPropDemoJson.ok, true);
+  assert.strictEqual(cliPropDemoJson.mode, 'proposal');
+  assert.strictEqual(cliPropDemoJson.proposal_applied, true);
+  assert.strictEqual(cliPropDemoJson.steps.length, 5);
+  console.log('  PASS [15G - Proposal Demo Walkthrough]: 5-step zero-write proposal + git apply sandbox demo verified via API and CLI.');
 }
 
 async function test16_DesktopNotificationAndWebhook(): Promise<void> {
@@ -4079,8 +4102,72 @@ async function test21_ExecDeliveryContract(): Promise<void> {
     const exRow = exEngine.inspectMeshState({ contract_id: exDispatched.contract_id }).contracts[0];
     assert.strictEqual((exRow.structured_output as any).verdict, 'CHANGES_REQUESTED');
     assert.strictEqual((exRow.structured_output as any).findings.length, 1);
+
+    // Validate ADR-0007 proposal examples (dispatch-proposal, fulfill-proposal, proposal-handler.example.cjs)
+    const { assertSafeProposalPatch: checkProposalExamplePatch } = await import('../src/fingerprint.js');
+    const dispatchPropExample = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../docs/examples/dispatch-proposal.example.json'), 'utf8')
+    );
+    const fulfillPropExample = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../docs/examples/fulfill-proposal.example.json'), 'utf8')
+    );
+    const parsedPropDispatch = DispatchContractSchema.parse(dispatchPropExample);
+    assert.strictEqual(parsedPropDispatch.write_mode, 'proposal');
+    const parsedPropFulfill = FulfillContractSchema.parse(fulfillPropExample);
+    assert.ok(parsedPropFulfill.proposed_patch, 'fulfill-proposal.example.json must carry proposed_patch');
+
+    const propExWs = path.join(dir, 'proposal-example-ws');
+    fs.mkdirSync(path.join(propExWs, 'src'), { recursive: true });
+    const propExCalc = path.join(propExWs, 'src', 'calc.ts');
+    const propExSource = [
+      'export function add(a: number, b: number): number {',
+      '  return a + b;',
+      '}',
+      '',
+      'export function divide(a: number, b: number): number {',
+      '  if (b == 0) {',
+      "    throw new Error('Division by zero');",
+      '  }',
+      '  return a / b;',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(propExCalc, propExSource, 'utf8');
+    const propPatchCheck = checkProposalExamplePatch(propExWs, parsedPropFulfill.proposed_patch!, ['src/calc.ts']);
+    assert.strictEqual(propPatchCheck.sha256.length, 64);
+
+    const propExDispatched = exEngine.dispatchContract({
+      requester_agent: 'antigravity',
+      target_agent: 'workbuddy',
+      task_type: 'implementation',
+      write_mode: 'proposal',
+      title: 'Run reference proposal-handler.example.cjs',
+      context_summary: 'Propose strict equality fix in src/calc.ts',
+      workspace_root: propExWs,
+      pointers: [{ path: 'src/calc.ts', line_range: [5, 10] }],
+    });
+    const propExPoll = await exEngine.pollNextTask({ agent_id: 'workbuddy' });
+    assert.ok(propExPoll.has_task && propExPoll.contract);
+    const propHandlerPath = path.resolve(__dirname, '../docs/examples/proposal-handler.example.cjs');
+    const propExExec = await executeTaskAndFulfill(
+      exEngine,
+      propExPoll.contract as unknown as ContractPayload,
+      { execFile: propHandlerPath, delivery: 'envelope' },
+      { heartbeatIntervalMs: 1000 }
+    );
+    assert.strictEqual(propExExec.ok, true, JSON.stringify(propExExec));
+    assert.strictEqual(propExExec.status, 'COMPLETED');
+    assert.strictEqual(fs.readFileSync(propExCalc, 'utf8'), propExSource, 'proposal-handler.example.cjs must leave disk untouched');
+    const propExApply = exEngine.applyContractPatch({
+      contract_id: propExDispatched.contract_id,
+      agent_id: 'antigravity',
+    });
+    assert.strictEqual(propExApply.ok, true, JSON.stringify(propExApply));
+    assert.strictEqual(propExApply.status, 'APPLIED');
+    assert.ok(fs.readFileSync(propExCalc, 'utf8').includes('if (b === 0)'));
+
     exEngine.close();
-    console.log('  PASS [21D - REQ-DOC-02 Examples Anti-Drift]: dispatch/fulfill/handler examples validated against Zod + Ajv and executed in strict envelope mode.');
+    console.log('  PASS [21D - REQ-DOC-02 Examples Anti-Drift]: review + proposal dispatch/fulfill/handler examples validated and executed end-to-end.');
   } finally {
     cleanup();
   }
@@ -4243,6 +4330,60 @@ async function test22_InitWizard(): Promise<void> {
     assert.strictEqual(byId(customRes, 'cursor').action, 'CREATED');
     assert.ok(fs.existsSync(customCfgPath));
     console.log('  PASS [22F - WorkBuddy .mcp.json & --local/--config-path]: existing .mcp.json merged in-place without sibling mcp.json; --local and --config-path verified.');
+
+    // 22G: ADR-0007 init --role <requester|worker|full> scoping & invalid role rejection
+    const roleCfgReq = path.join(dir, 'role-requester-mcp.json');
+    const roleCfgWrk = path.join(dir, 'role-worker-mcp.json');
+    const reqInit = await runInit({
+      environment: wbEnv,
+      clients: ['antigravity'],
+      role: 'requester',
+      configPath: roleCfgReq,
+      yes: true,
+      write: silent,
+    });
+    assert.strictEqual(reqInit.ok, true);
+    assert.strictEqual(byId(reqInit, 'antigravity').role, 'requester');
+    const parsedReqCfg = JSON.parse(fs.readFileSync(roleCfgReq, 'utf8'));
+    assert.deepStrictEqual(parsedReqCfg.mcpServers.ferrycat.env, {
+      AGENT_NAME: 'antigravity',
+      FERRYCAT_ROLE: 'requester',
+    });
+
+    const wrkInit = await runInit({
+      environment: wbEnv,
+      clients: ['workbuddy'],
+      role: 'worker',
+      configPath: roleCfgWrk,
+      yes: true,
+      write: silent,
+    });
+    assert.strictEqual(wrkInit.ok, true);
+    assert.strictEqual(byId(wrkInit, 'workbuddy').role, 'worker');
+    const parsedWrkCfg = JSON.parse(fs.readFileSync(roleCfgWrk, 'utf8'));
+    assert.deepStrictEqual(parsedWrkCfg.mcpServers.ferrycat.env, {
+      AGENT_NAME: 'workbuddy',
+      FERRYCAT_ROLE: 'worker',
+    });
+
+    await assert.rejects(
+      () => runInit({ environment: wbEnv, clients: ['cursor'], role: 'admin' as any, write: silent }),
+      /Invalid --role/
+    );
+
+    const cliRoleInit = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        [binPath, 'init', '--client', 'cursor', '--role', 'requester', '--dry-run', '--json'],
+        { env: { ...process.env, NODE_NO_WARNINGS: '1' } },
+        (err, stdout, stderr) => resolve({ code: err ? (err as any).code ?? 1 : 0, stdout, stderr })
+      );
+    });
+    assert.strictEqual(cliRoleInit.code, 0, cliRoleInit.stderr);
+    const cliRoleParsed = JSON.parse(cliRoleInit.stdout);
+    assert.strictEqual(cliRoleParsed.clients[0].role, 'requester');
+    assert.strictEqual(cliRoleParsed.clients[0].snippet.mcpServers.ferrycat.env.FERRYCAT_ROLE, 'requester');
+    console.log('  PASS [22G - init --role Scoping]: requester/worker FERRYCAT_ROLE injected via API and CLI; invalid roles rejected.');
   } finally {
     cleanup();
   }

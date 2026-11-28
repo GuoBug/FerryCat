@@ -18,9 +18,12 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
+import type { FerryCatRole } from './types.js';
 
 export type ConfigFormat = 'mcpServers' | 'vscode';
 export type ConfigScope = 'user' | 'project';
+
+const VALID_INIT_ROLES: ReadonlySet<FerryCatRole> = new Set(['full', 'requester', 'worker']);
 
 export interface McpClientSpec {
   id: string;
@@ -45,6 +48,8 @@ export interface InitOptions {
   clients?: string[];
   /** Override AGENT_NAME for every selected client. */
   agent?: string;
+  /** Optional FERRYCAT_ROLE (full | requester | worker) injected into server env (ADR-0007). */
+  role?: FerryCatRole;
   /** MCP server key inside the host config (default: "ferrycat"). */
   serverName?: string;
   /** Override config file path (requires a single --client). */
@@ -81,6 +86,7 @@ export interface ClientResult {
   detected: boolean;
   config_path: string;
   agent_name: string;
+  role?: FerryCatRole;
   action: ClientAction;
   backup_path?: string;
   message?: string;
@@ -196,12 +202,16 @@ export function buildClientRegistry(e: InitEnvironment): McpClientSpec[] {
 export function buildServerEntry(
   format: ConfigFormat,
   agentName: string,
-  local: boolean = false
+  local: boolean = false,
+  role?: FerryCatRole
 ): Record<string, unknown> {
   const localEntry = fileURLToPath(new URL('./index.js', import.meta.url));
+  const envMap: Record<string, string> = role
+    ? { AGENT_NAME: agentName, FERRYCAT_ROLE: role }
+    : { AGENT_NAME: agentName };
   const base = local
-    ? { command: process.execPath, args: ['--experimental-sqlite', localEntry], env: { AGENT_NAME: agentName } }
-    : { command: 'npx', args: ['-y', 'ferrycat'], env: { AGENT_NAME: agentName } };
+    ? { command: process.execPath, args: ['--experimental-sqlite', localEntry], env: envMap }
+    : { command: 'npx', args: ['-y', 'ferrycat'], env: envMap };
   return format === 'vscode' ? { type: 'stdio', ...base } : base;
 }
 
@@ -322,6 +332,12 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     if (!options.json) write(line);
   };
   const serverName = options.serverName ?? 'ferrycat';
+  const normalizedRole = options.role !== undefined ? (String(options.role).trim() as FerryCatRole) : undefined;
+  if (normalizedRole !== undefined && !VALID_INIT_ROLES.has(normalizedRole)) {
+    throw new Error(
+      `Invalid --role "${String(options.role)}": expected one of "full", "requester", or "worker" (ADR-0007).`
+    );
+  }
   const registry = buildClientRegistry(e);
 
   const knownIds = new Set(registry.map((c) => c.id));
@@ -356,7 +372,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
 
     const detected = spec.detectPaths.some((p) => fs.existsSync(p));
     const agentName = options.agent?.trim() || spec.defaultAgent;
-    const entry = buildServerEntry(spec.format, agentName, Boolean(options.local));
+    const entry = buildServerEntry(spec.format, agentName, Boolean(options.local), normalizedRole);
     const snippet = { [containerKey(spec.format)]: { [serverName]: entry } };
     const result: ClientResult = {
       id: spec.id,
@@ -364,6 +380,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
       detected,
       config_path: spec.configPath,
       agent_name: agentName,
+      ...(normalizedRole ? { role: normalizedRole } : {}),
       action: 'NOT_DETECTED',
       snippet,
     };
@@ -378,6 +395,9 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     say(`  * ${spec.label}${detected ? '' : ' (not detected, explicitly requested)'}`);
     say(`      config : ${spec.configPath}`);
     say(`      agent  : AGENT_NAME=${agentName}`);
+    if (normalizedRole) {
+      say(`      role   : FERRYCAT_ROLE=${normalizedRole}`);
+    }
 
     if (options.list) {
       result.action = 'SKIPPED';

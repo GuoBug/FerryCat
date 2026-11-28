@@ -1,0 +1,7 @@
+{
+  "contract_id": "fc_1793098036393_b7c9d10e",
+  "agent_id": "workbuddy",
+  "claim_token": "8e1192a4-3b5c-41d2-9f0a-cc82104ab771",
+  "result_summary": "Replaced loose equality guard in divide() with strict === as a zero-write unified diff proposal.",
+  "proposed_patch": "diff --git a/src/calc.ts b/src/calc.ts\n--- a/src/calc.ts\n+++ b/src/calc.ts\n@@ -5,3 +5,3 @@\n export function divide(a: number, b: number): number {\n-  if (b == 0) {\n+  if (b === 0) {\n     throw new Error('Division by zero');\n"
+}

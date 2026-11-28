@@ -24,6 +24,18 @@ pkg.version = targetVersion;
 fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
 console.log(`✓ Updated package.json (${oldVersion} -> ${targetVersion})`);
 
+// 1b. package-lock.json
+const lockPath = path.join(rootDir, 'package-lock.json');
+if (fs.existsSync(lockPath)) {
+  const lockJson = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  lockJson.version = targetVersion;
+  if (lockJson.packages && lockJson.packages['']) {
+    lockJson.packages[''].version = targetVersion;
+  }
+  fs.writeFileSync(lockPath, JSON.stringify(lockJson, null, 2) + '\n', 'utf8');
+  console.log(`✓ Updated package-lock.json (${targetVersion})`);
+}
+
 // 2. server.json
 const serverJsonPath = path.join(rootDir, 'server.json');
 if (fs.existsSync(serverJsonPath)) {
@@ -38,14 +50,16 @@ if (fs.existsSync(serverJsonPath)) {
   console.log(`✓ Updated server.json (${targetVersion})`);
 }
 
-// 3. src/index.ts
-const indexPath = path.join(rootDir, 'src', 'index.ts');
-if (fs.existsSync(indexPath)) {
-  let content = fs.readFileSync(indexPath, 'utf8');
-  content = content.replace(/return pkg\.version \?\? '[^']+';/g, `return pkg.version ?? '${targetVersion}';`);
-  content = content.replace(/return '[^']+';\s*}\s*const PKG_VERSION/g, `return '${targetVersion}';\n  }\n}\n\nconst PKG_VERSION`);
-  fs.writeFileSync(indexPath, content, 'utf8');
-  console.log(`✓ Updated fallback version in src/index.ts`);
+// 3. src/index.ts & src/cli.ts fallback versions
+for (const relSrc of ['src/index.ts', 'src/cli.ts']) {
+  const srcPath = path.join(rootDir, relSrc);
+  if (fs.existsSync(srcPath)) {
+    let content = fs.readFileSync(srcPath, 'utf8');
+    content = content.replace(/return pkg\.version \?\? '[^']+';/g, `return pkg.version ?? '${targetVersion}';`);
+    content = content.replace(/(\}\s*catch\s*\{\s*return\s*)'[^']+';/g, `$1'${targetVersion}';`);
+    fs.writeFileSync(srcPath, content, 'utf8');
+    console.log(`✓ Updated fallback version in ${relSrc} (${targetVersion})`);
+  }
 }
 
 // 4. test/run-all.ts

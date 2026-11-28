@@ -3,7 +3,7 @@
   "name": "io.github.GuoBug/ferrycat",
   "title": "FerryCat",
   "description": "Contract-driven cross-host agent handoff, code review & verification harness via MCP & SQLite WAL",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "repository": {
     "url": "https://github.com/GuoBug/FerryCat",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "ferrycat",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "transport": {
         "type": "stdio"
       }
