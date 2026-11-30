@@ -5747,6 +5747,44 @@ async function test24_Adr0008_PrunePatchExportAndWorktreeIsolation(): Promise<vo
     );
 
     const wtEngine = new FerryCatEngine({ dbPath, defaultAgentName: 'antigravity', fingerprintRetryDelayMs: 5 });
+    // Regression guard for Windows 8.3 short paths (e.g. RUNNER~1 on windows-latest) & directory junctions
+    const { cleanupIsolatedWorktree: cleanupWtDirect } = await import('../src/worktree.js');
+    const aliasCandidates: string[] = [];
+    const junctionRepo = path.join(dir, 'wt-junction-alias');
+    try {
+      fs.symlinkSync(gitRepo, junctionRepo, process.platform === 'win32' ? 'junction' : 'dir');
+      aliasCandidates.push(junctionRepo);
+    } catch {
+      // ignore if symlink creation restricted
+    }
+    if (process.platform === 'win32') {
+      const shortOut = spawnSyncLocal('cmd.exe', ['/d', '/s', '/c', `for %I in ("${gitRepo}") do @echo %~sI`], { encoding: 'utf8', windowsHide: true });
+      const shortCandidate = (shortOut.stdout || '').trim();
+      if (shortCandidate && fs.existsSync(shortCandidate)) {
+        aliasCandidates.push(shortCandidate);
+      }
+    }
+    for (const aliasWs of aliasCandidates) {
+      const cAlias = wtEngine.dispatchContract({
+        requester_agent: 'antigravity',
+        target_agent: 'wt-worker',
+        task_type: 'code_review',
+        title: 'Alias / 8.3 short-path worktree canonicalization check',
+        context_summary: 'Must not throw WORKTREE_PATH_ESCAPE on RUNNER~1 or junctions',
+        workspace_root: aliasWs,
+        pointers: [{ path: 'src/app.ts' }],
+      });
+      const pAlias = await wtEngine.pollNextTask({ agent_id: 'wt-worker' });
+      const aliasWt = prepareIsolatedWorktree(pAlias.contract!);
+      assert.strictEqual(cleanupWtDirect(aliasWt.repoRoot, aliasWt.worktreeRoot).cleaned, true);
+      wtEngine.fulfillContract({
+        contract_id: cAlias.contract_id,
+        agent_id: 'wt-worker',
+        claim_token: pAlias.contract?.claim_token,
+        result_summary: 'Alias worktree verified',
+      });
+    }
+
     const cWtProp = wtEngine.dispatchContract({
       requester_agent: 'antigravity',
       target_agent: 'wt-worker',

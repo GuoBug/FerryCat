@@ -67,6 +67,33 @@ export function buildCleanGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): Node
   return env;
 }
 
+/**
+ * Canonicalizes filesystem paths using OS-native handle resolution (`fs.realpathSync.native`),
+ * expanding Windows 8.3 short names (e.g. `RUNNER~1` -> `runneradmin` on GitHub Actions) and
+ * macOS `/var` -> `/private/var` symlinks so Node paths match `git rev-parse --show-toplevel`.
+ */
+export function resolveCanonicalPath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  let canonical = resolved;
+  try {
+    if (typeof fs.realpathSync.native === 'function') {
+      canonical = fs.realpathSync.native(resolved);
+    } else {
+      canonical = fs.realpathSync(resolved);
+    }
+  } catch {
+    try {
+      canonical = fs.realpathSync(resolved);
+    } catch {
+      canonical = resolved;
+    }
+  }
+  if (process.platform === 'win32' && /^[a-z]:/.test(canonical)) {
+    canonical = canonical[0].toUpperCase() + canonical.slice(1);
+  }
+  return canonical;
+}
+
 export function prepareIsolatedWorktree(contract: {
   contract_id: string;
   workspace_root: string;
@@ -76,7 +103,7 @@ export function prepareIsolatedWorktree(contract: {
   if (!fs.existsSync(resolvedHostWs)) {
     throw new Error(`WORKTREE_MISSING_WORKSPACE: workspace_root "${resolvedHostWs}" does not exist.`);
   }
-  const realHostWs = fs.realpathSync(resolvedHostWs);
+  const realHostWs = resolveCanonicalPath(resolvedHostWs);
   const gitEnv = buildCleanGitEnv();
 
   const topRes = spawnSync('git', ['rev-parse', '--show-toplevel'], {
@@ -94,7 +121,7 @@ export function prepareIsolatedWorktree(contract: {
     );
   }
 
-  const realRepoRoot = fs.realpathSync(path.resolve(topRes.stdout.trim()));
+  const realRepoRoot = resolveCanonicalPath(topRes.stdout.trim());
   const relSubdir = path.relative(realRepoRoot, realHostWs);
   if (relSubdir.startsWith('..') || path.isAbsolute(relSubdir)) {
     throw new Error(
@@ -117,11 +144,12 @@ export function prepareIsolatedWorktree(contract: {
 
   const safeId = contract.contract_id.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
   const randSuffix = crypto.randomBytes(4).toString('hex');
-  const worktreeRoot = path.join(os.tmpdir(), `ferrycat-wt-${safeId}-${randSuffix}`);
+  const canonicalTmpDir = resolveCanonicalPath(os.tmpdir());
+  const rawWorktreeRoot = path.join(canonicalTmpDir, `ferrycat-wt-${safeId}-${randSuffix}`);
 
   const addRes = spawnSync(
     'git',
-    ['-c', 'core.symlinks=false', '-c', 'core.autocrlf=false', 'worktree', 'add', '--detach', worktreeRoot, headSha],
+    ['-c', 'core.symlinks=false', '-c', 'core.autocrlf=false', 'worktree', 'add', '--detach', rawWorktreeRoot, headSha],
     {
       cwd: realRepoRoot,
       encoding: 'utf8',
@@ -133,8 +161,10 @@ export function prepareIsolatedWorktree(contract: {
     const detail = addRes.error
       ? addRes.error.message
       : (addRes.stderr || addRes.stdout || 'git worktree add failed').trim();
-    throw new Error(`WORKTREE_CREATE_FAILED: failed to create detached worktree at "${worktreeRoot}": ${detail}`);
+    throw new Error(`WORKTREE_CREATE_FAILED: failed to create detached worktree at "${rawWorktreeRoot}": ${detail}`);
   }
+
+  const worktreeRoot = resolveCanonicalPath(rawWorktreeRoot);
 
   try {
     const effectiveWorkspaceRoot = relSubdir
@@ -155,7 +185,7 @@ export function prepareIsolatedWorktree(contract: {
       repoRoot: realRepoRoot,
       worktreeRoot,
       effectiveWorkspaceRoot,
-      hostWorkspaceRoot: resolvedHostWs,
+      hostWorkspaceRoot: realHostWs,
       headSha,
     };
   } catch (err) {
@@ -172,10 +202,15 @@ export function cleanupIsolatedWorktree(
     return { cleaned: true };
   }
 
-  const resolvedWt = path.resolve(worktreeRoot);
+  const rawResolvedWt = path.resolve(worktreeRoot);
+  const resolvedWt = fs.existsSync(rawResolvedWt)
+    ? resolveCanonicalPath(rawResolvedWt)
+    : path.join(resolveCanonicalPath(path.dirname(rawResolvedWt)), path.basename(rawResolvedWt));
   // Safety guard: only ever delete directories inside os.tmpdir() matching ferrycat-wt-*
-  const resolvedTmp = path.resolve(os.tmpdir());
-  const relToTmp = path.relative(resolvedTmp, resolvedWt);
+  const resolvedTmp = resolveCanonicalPath(os.tmpdir());
+  const cmpTmp = process.platform === 'win32' ? resolvedTmp.toLowerCase() : resolvedTmp;
+  const cmpWt = process.platform === 'win32' ? resolvedWt.toLowerCase() : resolvedWt;
+  const relToTmp = path.relative(cmpTmp, cmpWt);
   if (
     relToTmp.startsWith('..') ||
     path.isAbsolute(relToTmp) ||
@@ -191,13 +226,13 @@ export function cleanupIsolatedWorktree(
   let repoCwd: string | null = null;
   if (workspaceOrRepoRoot && fs.existsSync(workspaceOrRepoRoot)) {
     const topRes = spawnSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: path.resolve(workspaceOrRepoRoot),
+      cwd: resolveCanonicalPath(workspaceOrRepoRoot),
       encoding: 'utf8',
       env: gitEnv,
       windowsHide: true,
     });
     if (!topRes.error && topRes.status === 0 && topRes.stdout.trim()) {
-      repoCwd = topRes.stdout.trim();
+      repoCwd = resolveCanonicalPath(topRes.stdout.trim());
     }
   }
 
@@ -259,8 +294,8 @@ function parseWorktreeStatusEntries(session: IsolatedWorktreeSession): ParsedPor
     throw new Error(`WORKTREE_STATUS_FAILED: failed to inspect isolated worktree changes: ${detail}`);
   }
 
-  const realWtRoot = fs.realpathSync(session.worktreeRoot);
-  const realEffectiveWs = fs.realpathSync(session.effectiveWorkspaceRoot);
+  const realWtRoot = resolveCanonicalPath(session.worktreeRoot);
+  const realEffectiveWs = resolveCanonicalPath(session.effectiveWorkspaceRoot);
   const tokens = (statusRes.stdout || '').split('\0');
   const items: ParsedPorcelainItem[] = [];
 
