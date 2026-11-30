@@ -50,6 +50,76 @@ function assertCleanPathSegments(rawPath: string, label: string): void {
   }
 }
 
+export function assertSafeExportPath(rawDestPath: string, force: boolean = false): string {
+  if (!rawDestPath || !rawDestPath.trim()) {
+    throw new SecurityPolicyError('Export path rejected: path cannot be empty.');
+  }
+  if (/[\x00-\x1f\x7f]/.test(rawDestPath)) {
+    throw new SecurityPolicyError('Export path rejected: path contains NUL or control characters.');
+  }
+
+  const resolvedDest = path.resolve(rawDestPath.trim());
+  const parsed = path.parse(resolvedDest);
+  const relAfterRoot = resolvedDest.slice(parsed.root.length);
+  assertCleanPathSegments(relAfterRoot, 'Export path');
+
+  const normalizedDest = resolvedDest.replace(/\\/g, '/');
+  for (const pattern of SENSITIVE_PATTERNS) {
+    if (pattern.test(normalizedDest) || pattern.test(path.basename(normalizedDest))) {
+      throw new SecurityPolicyError(
+        `Export path rejected by security blacklist: "${rawDestPath}" matches sensitive file pattern.`
+      );
+    }
+  }
+
+  // Validate nearest existing ancestor physical realpath against sensitive directories (e.g. symlink -> .git/hooks)
+  let ancestor = path.dirname(resolvedDest);
+  while (!fs.existsSync(ancestor)) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) break;
+    ancestor = parent;
+  }
+  if (fs.existsSync(ancestor)) {
+    const realAncestor = fs.realpathSync(ancestor).replace(/\\/g, '/');
+    for (const pattern of SENSITIVE_PATTERNS) {
+      if (pattern.test(realAncestor)) {
+        throw new SecurityPolicyError(
+          `Export path rejected by security blacklist: ancestor "${ancestor}" resolves inside sensitive directory "${realAncestor}".`
+        );
+      }
+    }
+  }
+
+  if (fs.existsSync(resolvedDest)) {
+    const lstat = fs.lstatSync(resolvedDest);
+    if (lstat.isSymbolicLink()) {
+      throw new SecurityPolicyError(
+        `Export path rejected: target "${resolvedDest}" is a symbolic link.`
+      );
+    }
+    if (lstat.isDirectory()) {
+      throw new SecurityPolicyError(
+        `Export path rejected: target "${resolvedDest}" is an existing directory, expected a file path.`
+      );
+    }
+    const realTarget = fs.realpathSync(resolvedDest).replace(/\\/g, '/');
+    for (const pattern of SENSITIVE_PATTERNS) {
+      if (pattern.test(realTarget) || pattern.test(path.basename(realTarget))) {
+        throw new SecurityPolicyError(
+          `Export path rejected by security blacklist: "${resolvedDest}" resolves to sensitive file "${realTarget}".`
+        );
+      }
+    }
+    if (!force) {
+      throw new Error(
+        `Export target "${resolvedDest}" already exists. Pass --force to overwrite it.`
+      );
+    }
+  }
+
+  return resolvedDest;
+}
+
 export function assertSafePointerPath(workspaceRoot: string, rawPath: string): string {
   assertCleanPathSegments(rawPath, 'Pointer');
   const normalizedRaw = rawPath.replace(/\\/g, '/');

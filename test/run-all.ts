@@ -5400,6 +5400,601 @@ async function test23_Adr0007_RoleScopingOverlapProposalAndRemediation(): Promis
   }
 }
 
+async function test24_Adr0008_PrunePatchExportAndWorktreeIsolation(): Promise<void> {
+  console.log(
+    '\n[Test 24] ADR-0008: Terminal Storage Pruning (prune), Safe Patch Export (--export-patch) & Git Worktree Isolation'
+  );
+  const cliPath = path.resolve(__dirname, '../dist/cli.js');
+  const binPath = path.resolve(__dirname, '../bin/ferrycat.js');
+  const { spawnSync: spawnSyncLocal } = await import('node:child_process');
+  const { prepareIsolatedWorktree } = await import('../src/worktree.js');
+  const { SecurityPolicyError } = await import('../src/fingerprint.js');
+  const { FerryCatDaemon } = await import('../src/daemon.js');
+  const { dir, dbPath, cleanup } = createTempWorkspace('adr0008');
+
+  const runCliCmd = (
+    bin: string,
+    args: string[],
+    extraEnv: Record<string, string> = { AGENT_NAME: 'antigravity' }
+  ): Promise<{ code: number; stdout: string; stderr: string }> =>
+    new Promise((resolve) => {
+      const execArgs = bin === cliPath ? ['--experimental-sqlite', bin, ...args] : [bin, ...args];
+      execFile(
+        process.execPath,
+        execArgs,
+        { env: { ...process.env, FERRYCAT_DB_PATH: dbPath, NODE_NO_WARNINGS: '1', ...extraEnv } },
+        (err, stdout, stderr) => resolve({ code: err ? ((err as any).code ?? 1) : 0, stdout, stderr })
+      );
+    });
+
+  try {
+    // -------------------------------------------------------------------------
+    // 24A: REQ-OPS-01 `prune` Safety Redlines, --strip-blobs & --vacuum
+    // -------------------------------------------------------------------------
+    const pruneWs = path.join(dir, 'prune-ws');
+    fs.mkdirSync(pruneWs, { recursive: true });
+    const pruneFile = path.join(pruneWs, 'mod.ts');
+    fs.writeFileSync(pruneFile, 'export const v = 1;\n', 'utf8');
+
+    const nowBase = 1_850_000_000_000;
+    const twentyDaysAgo = nowBase - 20 * 24 * 60 * 60 * 1000;
+    const oneDayAgo = nowBase - 1 * 24 * 60 * 60 * 1000;
+
+    const eng = new FerryCatEngine({ dbPath, defaultAgentName: 'antigravity', fingerprintRetryDelayMs: 5 });
+
+    // 1) Old COMPLETED proposal contract (20 days old) with ~60KB proposed_patch
+    const cOldComp = eng.dispatchContract(
+      {
+        requester_agent: 'antigravity',
+        target_agent: 'workbuddy',
+        task_type: 'implementation',
+        write_mode: 'proposal',
+        title: 'Old completed proposal with large patch',
+        context_summary: 'Should be eligible for 14d prune',
+        workspace_root: pruneWs,
+        pointers: [{ path: 'mod.ts' }],
+      },
+      twentyDaysAgo - 5000
+    );
+    const pOldComp = await eng.pollNextTask({ agent_id: 'workbuddy' }, twentyDaysAgo - 4000);
+    const bigCommentLines = Array.from({ length: 900 }, (_, idx) => `+// generated line ${idx}: ${'x'.repeat(50)}`).join('\n');
+    const largeValidPatch =
+      `diff --git a/mod.ts b/mod.ts\n--- a/mod.ts\n+++ b/mod.ts\n@@ -1,1 +1,901 @@\n export const v = 1;\n${bigCommentLines}\n`;
+    const fOldComp = eng.fulfillContract(
+      {
+        contract_id: cOldComp.contract_id,
+        agent_id: 'workbuddy',
+        claim_token: pOldComp.contract?.claim_token,
+        result_summary: 'Delivered 60KB proposal',
+        proposed_patch: largeValidPatch,
+      },
+      twentyDaysAgo
+    );
+    assert.strictEqual(fOldComp.status, 'COMPLETED');
+
+    // 2) Old FAILED contract (20 days old)
+    const cOldFail = eng.dispatchContract(
+      {
+        requester_agent: 'antigravity',
+        target_agent: 'workbuddy',
+        task_type: 'code_review',
+        title: 'Old failed contract',
+        context_summary: 'Failed 20 days ago',
+        workspace_root: pruneWs,
+        pointers: [{ path: 'mod.ts' }],
+      },
+      twentyDaysAgo - 3000
+    );
+    const pOldFail = await eng.pollNextTask({ agent_id: 'workbuddy' }, twentyDaysAgo - 2000);
+    eng.recordSalvage({
+      contract_id: cOldFail.contract_id,
+      agent_id: 'workbuddy',
+      claim_token: pOldFail.contract?.claim_token,
+      salvage: { log: 'y'.repeat(16_000) },
+    });
+    eng.failContract(
+      {
+        contract_id: cOldFail.contract_id,
+        agent_id: 'workbuddy',
+        claim_token: pOldFail.contract?.claim_token,
+        reason: 'Old failure',
+      },
+      twentyDaysAgo
+    );
+
+    // 3) Recent COMPLETED contract (1 day old — MUST survive 14d prune)
+    const cRecentComp = eng.dispatchContract(
+      {
+        requester_agent: 'antigravity',
+        target_agent: 'workbuddy',
+        task_type: 'code_review',
+        title: 'Recent completed contract',
+        context_summary: '1 day old',
+        workspace_root: pruneWs,
+        pointers: [{ path: 'mod.ts' }],
+      },
+      oneDayAgo - 2000
+    );
+    const pRecent = await eng.pollNextTask({ agent_id: 'workbuddy' }, oneDayAgo - 1000);
+    eng.fulfillContract(
+      {
+        contract_id: cRecentComp.contract_id,
+        agent_id: 'workbuddy',
+        claim_token: pRecent.contract?.claim_token,
+        result_summary: 'Fresh review',
+      },
+      oneDayAgo
+    );
+
+    // 4) Active CLAIMED and SUBMITTED contracts (even with old created_at — MUST NEVER be pruned!)
+    const cActiveClaimed = eng.dispatchContract(
+      {
+        requester_agent: 'antigravity',
+        target_agent: 'workbuddy',
+        task_type: 'code_review',
+        title: 'Active CLAIMED contract',
+        context_summary: 'Must never be pruned',
+        workspace_root: pruneWs,
+        pointers: [{ path: 'mod.ts' }],
+      },
+      twentyDaysAgo
+    );
+    await eng.pollNextTask({ agent_id: 'workbuddy' }, twentyDaysAgo + 1000);
+
+    const cActiveSubmitted = eng.dispatchContract(
+      {
+        requester_agent: 'antigravity',
+        target_agent: 'other-worker',
+        task_type: 'code_review',
+        title: 'Active SUBMITTED contract',
+        context_summary: 'Must never be pruned',
+        workspace_root: pruneWs,
+        pointers: [{ path: 'mod.ts' }],
+      },
+      twentyDaysAgo
+    );
+
+    // Non-terminal status passed to pruneContracts must throw immediately
+    assert.throws(
+      () => eng.pruneContracts({ statuses: ['SUBMITTED' as any] }, nowBase),
+      /Refusing to prune non-terminal status/i
+    );
+    assert.throws(
+      () => eng.pruneContracts({ statuses: ['CLAIMED' as any] }, nowBase),
+      /Refusing to prune non-terminal status/i
+    );
+
+    // Dry-run matches only the 2 old terminal rows
+    const dryPrune = eng.pruneContracts({ dry_run: true }, nowBase);
+    assert.strictEqual(dryPrune.ok, true);
+    assert.strictEqual(dryPrune.dry_run, true);
+    assert.strictEqual(dryPrune.matched_count, 2);
+    assert.strictEqual(dryPrune.affected_count, 0);
+    assert.ok(dryPrune.reclaimed_blob_bytes > 60_000);
+
+    // --strip-blobs clears blobs while retaining audit row & SHA-256 hash
+    const stripPrune = eng.pruneContracts({ strip_blobs: true }, nowBase);
+    assert.strictEqual(stripPrune.mode, 'STRIP_BLOBS');
+    assert.strictEqual(stripPrune.affected_count, 2);
+    const strippedRow = eng.inspectMeshState({ contract_id: cOldComp.contract_id, include_patch: true }).contracts[0];
+    assert.strictEqual(strippedRow.status, 'COMPLETED');
+    assert.strictEqual(strippedRow.proposed_patch, null, 'proposed_patch blob must be stripped');
+    assert.strictEqual(
+      strippedRow.proposed_patch_sha256,
+      fOldComp.proposed_patch_sha256,
+      'proposed_patch_sha256 cryptographic audit trail must remain intact'
+    );
+
+    // Delete old COMPLETED row + VACUUM; verify active & recent rows untouched
+    const deletePrune = eng.pruneContracts({ statuses: ['COMPLETED'], vacuum: true }, nowBase);
+    assert.strictEqual(deletePrune.mode, 'DELETE_ROWS');
+    assert.strictEqual(deletePrune.affected_count, 1);
+    assert.strictEqual(deletePrune.vacuumed, true);
+    assert.strictEqual(eng.inspectMeshState({ contract_id: cOldComp.contract_id }).contracts.length, 0);
+    assert.strictEqual(eng.inspectMeshState({ contract_id: cOldFail.contract_id }).contracts.length, 1);
+    assert.strictEqual(eng.inspectMeshState({ contract_id: cRecentComp.contract_id }).contracts.length, 1);
+    assert.strictEqual(eng.inspectMeshState({ contract_id: cActiveClaimed.contract_id }).contracts[0].status, 'CLAIMED');
+    assert.strictEqual(eng.inspectMeshState({ contract_id: cActiveSubmitted.contract_id }).contracts[0].status, 'SUBMITTED');
+    eng.close();
+
+    // Verify CLI `bin/ferrycat.js prune --older-than 14d --dry-run` routing
+    const cliPruneDry = await runCliCmd(binPath, ['prune', '--older-than', '14d', '--dry-run']);
+    assert.strictEqual(cliPruneDry.code, 0, cliPruneDry.stderr);
+    assert.strictEqual(JSON.parse(cliPruneDry.stdout).dry_run, true);
+    console.log(
+      '  PASS [24A - REQ-OPS-01 Storage Pruning]: dry-run, --strip-blobs (preserving SHA-256), --vacuum, and active-contract immunity verified.'
+    );
+
+    // -------------------------------------------------------------------------
+    // 24B: REQ-CLI-08 Safe Proposal Patch Export (--export-patch) & Conflict Recovery
+    // -------------------------------------------------------------------------
+    const expEngine = new FerryCatEngine({ dbPath, defaultAgentName: 'antigravity', fingerprintRetryDelayMs: 5 });
+    const cExport = expEngine.dispatchContract({
+      requester_agent: 'antigravity',
+      target_agent: 'workbuddy',
+      task_type: 'implementation',
+      write_mode: 'proposal',
+      title: 'Proposal conflict export test',
+      context_summary: 'Update v in mod.ts',
+      workspace_root: pruneWs,
+      pointers: [{ path: 'mod.ts' }],
+    });
+    const pExport = await expEngine.pollNextTask({ agent_id: 'workbuddy' });
+    const exportSamplePatch = 'diff --git a/mod.ts b/mod.ts\n--- a/mod.ts\n+++ b/mod.ts\n@@ -1 +1 @@\n-export const v = 1;\n+export const v = 2;\n';
+    expEngine.fulfillContract({
+      contract_id: cExport.contract_id,
+      agent_id: 'workbuddy',
+      claim_token: pExport.contract?.claim_token,
+      result_summary: 'Proposed v = 2',
+      proposed_patch: exportSamplePatch,
+    });
+
+    // Mutate host mod.ts mid-flight to trigger PROPOSAL_CONFLICT
+    fs.writeFileSync(pruneFile, 'export const v = 999; // host edit\n', 'utf8');
+    const conflictRes = expEngine.applyContractPatch({ contract_id: cExport.contract_id });
+    assert.strictEqual(conflictRes.status, 'PROPOSAL_CONFLICT');
+    assert.ok(
+      conflictRes.remediation?.hint.includes('--export-patch'),
+      `Expected --export-patch hint on PROPOSAL_CONFLICT, got: ${conflictRes.remediation?.hint}`
+    );
+
+    // MCP-bound applyContractPatch export_patch_path must enforce workspace_root containment
+    assert.throws(
+      () =>
+        expEngine.applyContractPatch({
+          contract_id: cExport.contract_id,
+          export_patch_path: '../escaped.patch',
+        }),
+      SecurityPolicyError
+    );
+    expEngine.close();
+
+    // CLI `apply --id <id> --export-patch <file>` succeeds even on drifted workspace without mutating workspace
+    const exportedFile = path.join(dir, 'recovered-pending.patch');
+    const cliExp1 = await runCliCmd(binPath, [
+      'apply',
+      '--id',
+      cExport.contract_id,
+      '--export-patch',
+      exportedFile,
+    ]);
+    assert.strictEqual(cliExp1.code, 0, cliExp1.stderr);
+    const cliExp1Json = JSON.parse(cliExp1.stdout);
+    assert.strictEqual(cliExp1Json.ok, true);
+    assert.strictEqual(cliExp1Json.status, 'EXPORTED');
+    assert.strictEqual(fs.readFileSync(exportedFile, 'utf8'), exportSamplePatch);
+    assert.strictEqual(fs.readFileSync(pruneFile, 'utf8'), 'export const v = 999; // host edit\n');
+
+    // Re-export without --force refuses overwrite with exit code 1; with --force succeeds
+    const cliExpNoForce = await runCliCmd(cliPath, [
+      'apply',
+      '--id',
+      cExport.contract_id,
+      '--export-patch',
+      exportedFile,
+    ]);
+    assert.strictEqual(cliExpNoForce.code, 1);
+    assert.match(cliExpNoForce.stderr, /Pass --force to overwrite/i);
+
+    const cliExpForce = await runCliCmd(cliPath, [
+      'apply',
+      '--id',
+      cExport.contract_id,
+      '--export-patch',
+      exportedFile,
+      '--force',
+    ]);
+    assert.strictEqual(cliExpForce.code, 0, cliExpForce.stderr);
+
+    // Sensitive target (.env / .git / unauthorized worker) blocked
+    for (const badOut of [path.join(dir, '.env.patch'), path.join(dir, 'secret-key.pem'), path.join(dir, '.git', 'hooks', 'pre-commit')]) {
+      const badExp = await runCliCmd(cliPath, [
+        'apply',
+        '--id',
+        cExport.contract_id,
+        '--export-patch',
+        badOut,
+      ]);
+      assert.strictEqual(badExp.code, 1);
+    }
+    const wrongAgentExp = await runCliCmd(cliPath, [
+      'apply',
+      '--id',
+      cExport.contract_id,
+      '--agent',
+      'workbuddy',
+      '--export-patch',
+      path.join(dir, 'unauth.patch'),
+    ]);
+    assert.strictEqual(wrongAgentExp.code, 1);
+    assert.match(wrongAgentExp.stderr, /Permission denied/i);
+    console.log(
+      '  PASS [24B - REQ-CLI-08 Safe Patch Export]: Conflict patch exported atomically, overwrite blocked without --force, sensitive paths & non-requester blocked.'
+    );
+
+    // -------------------------------------------------------------------------
+    // 24C: REQ-ENG-05 (ADR-0008) Ephemeral `git worktree` Isolation
+    // -------------------------------------------------------------------------
+    const gitRepo = path.join(dir, 'wt-git-repo');
+    fs.mkdirSync(path.join(gitRepo, 'src'), { recursive: true });
+    spawnSyncLocal('git', ['init'], { cwd: gitRepo, windowsHide: true });
+    spawnSyncLocal('git', ['config', 'user.email', 'test@ferrycat.local'], { cwd: gitRepo, windowsHide: true });
+    spawnSyncLocal('git', ['config', 'user.name', 'FerryCat Test'], { cwd: gitRepo, windowsHide: true });
+    spawnSyncLocal('git', ['config', 'core.autocrlf', 'false'], { cwd: gitRepo, windowsHide: true });
+
+    const appPath = path.join(gitRepo, 'src', 'app.ts');
+    const origApp = 'export const base = 10;\n';
+    fs.writeFileSync(appPath, origApp, 'utf8');
+    spawnSyncLocal('git', ['add', '-A'], { cwd: gitRepo, windowsHide: true });
+    spawnSyncLocal('git', ['commit', '-m', 'Initial commit'], { cwd: gitRepo, windowsHide: true });
+
+    // 1) Proposal mode + `--isolation worktree` via CLI worker: edits files on disk inside worktree,
+    //    auto-harvests unified diff into proposed_patch while leaving host repo 100% untouched!
+    const wtPropScript = path.join(dir, 'wt-prop-handler.cjs');
+    fs.writeFileSync(
+      wtPropScript,
+      [
+        "const fs = require('node:fs');",
+        "const path = require('node:path');",
+        "const ws = process.env.FERRYCAT_WORKSPACE_ROOT;",
+        "if (process.env.FERRYCAT_ISOLATION !== 'worktree') process.exit(2);",
+        "if (path.resolve(ws) === path.resolve(process.env.FERRYCAT_HOST_WORKSPACE_ROOT)) process.exit(3);",
+        "fs.writeFileSync(path.join(ws, 'src', 'app.ts'), 'export const base = 20;\\n', 'utf8');",
+        "fs.writeFileSync(path.join(ws, 'src', 'added.ts'), 'export const bonus = true;\\n', 'utf8');",
+        "process.stdout.write(JSON.stringify({ ferrycat_delivery: { result_summary: 'Edited & verified inside isolated worktree' } }) + '\\n');",
+      ].join('\n'),
+      'utf8'
+    );
+
+    const wtEngine = new FerryCatEngine({ dbPath, defaultAgentName: 'antigravity', fingerprintRetryDelayMs: 5 });
+    const cWtProp = wtEngine.dispatchContract({
+      requester_agent: 'antigravity',
+      target_agent: 'wt-worker',
+      task_type: 'implementation',
+      write_mode: 'proposal',
+      title: 'Worktree auto-harvest proposal test',
+      context_summary: 'Edit src/app.ts and create src/added.ts inside isolated worktree',
+      workspace_root: gitRepo,
+      pointers: [{ path: 'src/app.ts' }],
+    });
+    wtEngine.close();
+
+    const cliWtProp = await runCliCmd(
+      cliPath,
+      [
+        'worker',
+        '--agent',
+        'wt-worker',
+        '--mode=exec',
+        '--once',
+        '--isolation',
+        'worktree',
+        '--delivery',
+        'envelope',
+        '--exec-file',
+        wtPropScript,
+      ],
+      { AGENT_NAME: 'wt-worker' }
+    );
+    assert.strictEqual(cliWtProp.code, 0, cliWtProp.stderr);
+    const cliWtPropJson = JSON.parse(cliWtProp.stdout);
+    assert.strictEqual(cliWtPropJson.execution.ok, true, cliWtProp.stdout);
+    assert.strictEqual(cliWtPropJson.execution.status, 'COMPLETED');
+    assert.strictEqual(fs.readFileSync(appPath, 'utf8'), origApp, 'Host src/app.ts must remain untouched before apply');
+    assert.strictEqual(fs.existsSync(path.join(gitRepo, 'src', 'added.ts')), false, 'Host src/added.ts must not exist before apply');
+
+    const wtEngine2 = new FerryCatEngine({ dbPath, defaultAgentName: 'antigravity', fingerprintRetryDelayMs: 5 });
+    const wtApply = wtEngine2.applyContractPatch({ contract_id: cWtProp.contract_id, agent_id: 'antigravity' });
+    assert.strictEqual(wtApply.ok, true, JSON.stringify(wtApply));
+    assert.strictEqual(wtApply.status, 'APPLIED');
+    assert.strictEqual(fs.readFileSync(appPath, 'utf8'), 'export const base = 20;\n');
+    assert.strictEqual(fs.readFileSync(path.join(gitRepo, 'src', 'added.ts'), 'utf8'), 'export const bonus = true;\n');
+
+    // Commit baseline 2 for direct >512KB + binary worktree test
+    spawnSyncLocal('git', ['add', '-A'], { cwd: gitRepo, windowsHide: true });
+    spawnSyncLocal('git', ['commit', '-m', 'Baseline 2'], { cwd: gitRepo, windowsHide: true });
+
+    // 2) Direct mode + `isolation: 'worktree'`: >512KB refactor (600KB) + raw binary file (.bin with NUL bytes)
+    const wtDirectBigScript = path.join(dir, 'wt-direct-big.cjs');
+    fs.writeFileSync(
+      wtDirectBigScript,
+      [
+        "const fs = require('node:fs');",
+        "const path = require('node:path');",
+        "const ws = process.env.FERRYCAT_WORKSPACE_ROOT;",
+        "const bigTs = 'export const payload = \"' + 'A'.repeat(600 * 1024) + '\";\\n';",
+        "fs.writeFileSync(path.join(ws, 'src', 'app.ts'), bigTs, 'utf8');",
+        "fs.mkdirSync(path.join(ws, 'assets'), { recursive: true });",
+        "fs.writeFileSync(path.join(ws, 'assets', 'icon.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x00, 0x7f]));",
+        "process.stdout.write(JSON.stringify({ ferrycat_delivery: { result_summary: 'Generated 600KB refactor + binary asset in worktree' } }) + '\\n');",
+      ].join('\n'),
+      'utf8'
+    );
+
+    const cWtBig = wtEngine2.dispatchContract({
+      requester_agent: 'antigravity',
+      target_agent: 'wt-worker',
+      task_type: 'implementation',
+      write_mode: 'direct',
+      title: '600KB + binary worktree direct sync test',
+      context_summary: 'Exceed 512KB patch limit and generate binary asset',
+      workspace_root: gitRepo,
+      pointers: [{ path: 'src/app.ts' }],
+    });
+    const pWtBig = await wtEngine2.pollNextTask({ agent_id: 'wt-worker' });
+    const seenEvents: string[] = [];
+    let createdWtDir = '';
+    const bigExecRes = await executeTaskAndFulfill(
+      wtEngine2,
+      pWtBig.contract as unknown as ContractPayload,
+      { execFile: wtDirectBigScript, isolation: 'worktree', delivery: 'envelope' },
+      {
+        onEvent: (ev) => {
+          seenEvents.push(String(ev.event));
+          if (ev.event === 'WORKTREE_CREATED') createdWtDir = String(ev.worktree_path);
+        },
+      }
+    );
+    assert.strictEqual(bigExecRes.ok, true, JSON.stringify(bigExecRes));
+    assert.strictEqual(bigExecRes.status, 'COMPLETED');
+    assert.ok(seenEvents.includes('WORKTREE_CREATED') && seenEvents.includes('WORKTREE_CLEANED'));
+    assert.ok(createdWtDir && !fs.existsSync(createdWtDir), 'Ephemeral worktree directory must be removed in finally');
+    assert.ok(fs.statSync(appPath).size > 600 * 1024, '600KB file must sync cleanly to host');
+    assert.deepStrictEqual(
+      fs.readFileSync(path.join(gitRepo, 'assets', 'icon.bin')),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x00, 0x7f])
+    );
+    const bigRow = wtEngine2.inspectMeshState({ contract_id: cWtBig.contract_id }).contracts[0] as any;
+    assert.ok(
+      bigRow.artifacts_pointers.some((a: any) => a.path === 'assets/icon.bin'),
+      'Newly created binary file in worktree must be auto-recorded in artifacts_pointers'
+    );
+
+    // 3) Host drift during isolated direct worktree run MUST refuse host overwrite
+    spawnSyncLocal('git', ['add', '-A'], { cwd: gitRepo, windowsHide: true });
+    spawnSyncLocal('git', ['commit', '-m', 'Baseline 3'], { cwd: gitRepo, windowsHide: true });
+
+    const wtDriftScript = path.join(dir, 'wt-host-drift.cjs');
+    fs.writeFileSync(
+      wtDriftScript,
+      [
+        "const fs = require('node:fs');",
+        "const path = require('node:path');",
+        "const ws = process.env.FERRYCAT_WORKSPACE_ROOT;",
+        "const hostWs = process.env.FERRYCAT_HOST_WORKSPACE_ROOT;",
+        "fs.writeFileSync(path.join(hostWs, 'src', 'app.ts'), '// concurrent human edit on host\\n', 'utf8');",
+        "fs.writeFileSync(path.join(ws, 'src', 'app.ts'), '// isolated worker edit\\n', 'utf8');",
+        "process.stdout.write(JSON.stringify({ ferrycat_delivery: { result_summary: 'Attempt sync over drifted host' } }) + '\\n');",
+      ].join('\n'),
+      'utf8'
+    );
+    const cWtDrift = wtEngine2.dispatchContract({
+      requester_agent: 'antigravity',
+      target_agent: 'wt-worker',
+      task_type: 'implementation',
+      write_mode: 'direct',
+      title: 'Host drift protection test',
+      context_summary: 'Must not overwrite concurrent human edit',
+      workspace_root: gitRepo,
+      pointers: [{ path: 'src/app.ts' }],
+    });
+    const pWtDrift = await wtEngine2.pollNextTask({ agent_id: 'wt-worker' });
+    const driftExecRes = await executeTaskAndFulfill(
+      wtEngine2,
+      pWtDrift.contract as unknown as ContractPayload,
+      { execFile: wtDriftScript, isolation: 'worktree', delivery: 'envelope' }
+    );
+    assert.strictEqual(driftExecRes.ok, false);
+    assert.match(driftExecRes.error ?? '', /WORKTREE_HOST_BASELINE_DRIFTED/);
+    assert.strictEqual(
+      fs.readFileSync(appPath, 'utf8'),
+      '// concurrent human edit on host\n',
+      'Concurrent human edit on host must NOT be overwritten'
+    );
+
+    // 4) Daemon crash recovery cleans up orphaned `ferrycat-wt-*` directory and re-queues contract
+    spawnSyncLocal('git', ['checkout', '--', 'src/app.ts'], { cwd: gitRepo, windowsHide: true });
+    const cWtCrash = wtEngine2.dispatchContract({
+      requester_agent: 'antigravity',
+      target_agent: 'wt-daemon-worker',
+      task_type: 'implementation',
+      write_mode: 'direct',
+      title: 'Orphaned worktree crash recovery test',
+      context_summary: 'Must clean temp worktree and re-queue to SUBMITTED',
+      workspace_root: gitRepo,
+      pointers: [{ path: 'src/app.ts' }],
+    });
+    const pWtCrash = await wtEngine2.pollNextTask({ agent_id: 'wt-daemon-worker' });
+    const orphanWt = prepareIsolatedWorktree(pWtCrash.contract!);
+    assert.ok(fs.existsSync(orphanWt.worktreeRoot), 'Simulated orphaned worktree must exist before recovery');
+    wtEngine2.close();
+
+    const wtDaemonCfg = path.join(dir, 'wt-daemon-cfg.json');
+    fs.writeFileSync(
+      wtDaemonCfg,
+      JSON.stringify({
+        version: 1,
+        daemon: {
+          lock_id: 'wt-recovery-lock',
+          lease_ttl_sec: 10,
+          heartbeat_interval_ms: 2000,
+          poll_interval_ms: 500,
+          notify: false,
+        },
+        agents: {},
+      }),
+      'utf8'
+    );
+    const seedWtDaemon = new FerryCatDaemon({ configPath: wtDaemonCfg, dbPath, notify: false });
+    const crashJournal = [
+      JSON.stringify({
+        seq: 1,
+        timestamp: Date.now() - 3000,
+        event: 'TASK_DISPATCHING',
+        daemon_owner_token: 'crashed-wt-daemon',
+        daemon_pid: 999999,
+        daemon_started_at: Date.now() - 6000,
+        lock_id: 'wt-recovery-lock',
+        contract_id: cWtCrash.contract_id,
+        target_agent: 'wt-daemon-worker',
+        task_type: 'implementation',
+        write_mode: 'direct',
+        isolation: 'worktree',
+        workspace_root: gitRepo,
+        claim_token: pWtCrash.contract?.claim_token,
+      }),
+      JSON.stringify({
+        seq: 2,
+        timestamp: Date.now() - 2500,
+        event: 'WORKTREE_CREATED',
+        daemon_owner_token: 'crashed-wt-daemon',
+        daemon_pid: 999999,
+        daemon_started_at: Date.now() - 6000,
+        lock_id: 'wt-recovery-lock',
+        contract_id: cWtCrash.contract_id,
+        target_agent: 'wt-daemon-worker',
+        isolation: 'worktree',
+        workspace_root: gitRepo,
+        worktree_path: orphanWt.worktreeRoot,
+        claim_token: pWtCrash.contract?.claim_token,
+      }),
+      JSON.stringify({
+        seq: 3,
+        timestamp: Date.now() - 2000,
+        event: 'CHILD_SPAWNED',
+        daemon_owner_token: 'crashed-wt-daemon',
+        daemon_pid: 999999,
+        daemon_started_at: Date.now() - 6000,
+        lock_id: 'wt-recovery-lock',
+        contract_id: cWtCrash.contract_id,
+        target_agent: 'wt-daemon-worker',
+        claim_token: pWtCrash.contract?.claim_token,
+        child_pid: 999998,
+      }),
+    ].join('\n') + '\n';
+    fs.writeFileSync(seedWtDaemon.journalPath, crashJournal, 'utf8');
+    seedWtDaemon.engine.close();
+
+    const wtHealer = new FerryCatDaemon({ configPath: wtDaemonCfg, dbPath, notify: false });
+    const wtRecovered = wtHealer.recoverFromJournal();
+    assert.strictEqual(wtRecovered.length, 1);
+    assert.strictEqual(wtRecovered[0].worktree_cleaned, true, 'Orphaned worktree must be cleaned by recoverFromJournal');
+    assert.strictEqual(fs.existsSync(orphanWt.worktreeRoot), false, 'Orphaned worktree directory must be removed from os.tmpdir()');
+    assert.strictEqual(wtRecovered[0].action, 'RELEASED_TO_QUEUE', 'Isolated worktree contract must re-queue safely');
+    assert.strictEqual(
+      wtHealer.engine.inspectMeshState({ contract_id: cWtCrash.contract_id }).contracts[0].status,
+      'SUBMITTED'
+    );
+    wtHealer.engine.close();
+
+    console.log(
+      '  PASS [24C - REQ-ENG-05 Git Worktree Isolation]: Proposal auto-harvest, 600KB + binary direct sync, host-drift zero-overwrite guard, and daemon crash worktree reclamation verified.'
+    );
+  } finally {
+    cleanup();
+  }
+}
+
 async function main(): Promise<void> {
   console.log('==============================================================');
   console.log(' FerryCat Offline Verification Suite (Node ' + process.version + ')');
@@ -5428,9 +6023,10 @@ async function main(): Promise<void> {
   await test21_ExecDeliveryContract();
   await test22_InitWizard();
   await test23_Adr0007_RoleScopingOverlapProposalAndRemediation();
+  await test24_Adr0008_PrunePatchExportAndWorktreeIsolation();
 
   console.log('\n==============================================================');
-  console.log(' ALL 23 TEST SUITES PASSED GREEN');
+  console.log(' ALL 24 TEST SUITES PASSED GREEN');
   console.log('==============================================================');
 }
 

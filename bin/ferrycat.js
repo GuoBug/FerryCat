@@ -22,6 +22,7 @@ const CLI_SUBCOMMANDS = new Set([
   'extend',
   'fail',
   'inspect',
+  'prune',
   'worker',
   'daemon',
 ]);

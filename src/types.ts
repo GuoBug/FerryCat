@@ -15,6 +15,8 @@ export type TaskType =
 
 export type WriteMode = 'direct' | 'proposal';
 
+export type IsolationMode = 'none' | 'worktree';
+
 export type FerryCatRole = 'full' | 'requester' | 'worker';
 
 export type RemediationAction =
@@ -309,6 +311,10 @@ export interface ApplyContractPatchInput {
   contract_id: string;
   agent_id?: string;
   dry_run?: boolean;
+  /** Optional safe local file path to export proposed_patch to without mutating workspace pointers (REQ-CLI-08). */
+  export_patch_path?: string;
+  /** Allow overwriting an existing regular file at export_patch_path (default: false, REQ-CLI-08). */
+  force_export?: boolean;
 }
 
 export interface ApplyContractPatchResult {
@@ -317,17 +323,75 @@ export interface ApplyContractPatchResult {
   status:
     | 'APPLIED'
     | 'DRY_RUN_OK'
+    | 'EXPORTED'
     | 'ALREADY_APPLIED'
     | 'PROPOSAL_CONFLICT'
     | 'PRECONDITION_FAILED';
   dry_run: boolean;
   proposed_patch_sha256?: string;
+  proposed_patch_bytes?: number;
+  exported_patch_path?: string;
   proposal_applied_at?: number;
   touched_files?: string[];
   verified_sha256?: Record<string, string>;
   drifted_files?: ProposalDriftItem[];
   git_check_error?: string;
   remediation?: RemediationEnvelope;
+  message: string;
+}
+
+export interface ExportContractPatchInput {
+  contract_id: string;
+  output_path: string;
+  force?: boolean;
+  agent_id?: string;
+}
+
+export interface ExportContractPatchResult {
+  ok: boolean;
+  contract_id: string;
+  status: 'EXPORTED' | 'PRECONDITION_FAILED';
+  exported_patch_path?: string;
+  proposed_patch_sha256?: string;
+  proposed_patch_bytes?: number;
+  proposal_applied_at?: number | null;
+  remediation?: RemediationEnvelope;
+  message: string;
+}
+
+export type PruneTerminalStatus =
+  | 'COMPLETED'
+  | 'POINTER_STALE'
+  | 'VALIDATION_FAILED'
+  | 'TIMED_OUT'
+  | 'FAILED';
+
+export interface PruneContractsInput {
+  /** Retain terminal contracts newer than (nowMs - older_than_ms). Default: 14 days. */
+  older_than_ms?: number;
+  /** Optional subset of terminal statuses to prune. Active statuses (SUBMITTED/CLAIMED) are strictly forbidden. */
+  statuses?: PruneTerminalStatus[];
+  /** When true, clears git_patch / proposed_patch / salvaged_result_json blobs while keeping contract audit rows. */
+  strip_blobs?: boolean;
+  /** Preview affected rows and reclaimable blob bytes without mutating SQLite. */
+  dry_run?: boolean;
+  /** Run WAL TRUNCATE checkpoint + VACUUM after pruning to reclaim physical disk pages. */
+  vacuum?: boolean;
+}
+
+export interface PruneContractsResult {
+  ok: boolean;
+  dry_run: boolean;
+  mode: 'DELETE_ROWS' | 'STRIP_BLOBS';
+  older_than_ms: number;
+  cutoff_timestamp: number;
+  matched_count: number;
+  affected_count: number;
+  reclaimed_blob_bytes: number;
+  vacuumed: boolean;
+  db_size_before_bytes: number;
+  db_size_after_bytes: number;
+  status_breakdown: Record<string, number>;
   message: string;
 }
 

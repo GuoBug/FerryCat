@@ -337,6 +337,18 @@ npx ferrycat daemon --config ./ferrycat.config.json
 npx ferrycat daemon --agent workbuddy --once
 ```
 
+### 6. Storage Pruning, Conflict Export & Isolated Git Worktrees (ADR-0008)
+```bash
+# Reclaim patch/salvage blobs on terminal contracts older than 14 days (never touches SUBMITTED/CLAIMED)
+npx ferrycat prune --older-than 14d --strip-blobs --vacuum
+
+# Safely export a conflicted proposal patch for manual 3-way review
+npx ferrycat apply --id <CONTRACT_ID> --export-patch ./pending.patch
+
+# Run automated worker inside an ephemeral detached git worktree (>512KB / binary / build-and-test safe)
+npx ferrycat worker --agent workbuddy --mode=exec --once --isolation worktree --exec-file ./handler.cjs
+```
+
 ---
 
 ## Exposed MCP Tools & Role-Scoped Governance (ADR-0007)
@@ -368,6 +380,7 @@ All MCP tools declare native `ToolAnnotations` (`openWorldHint: false` across th
 > - [ADR-0005: Controlled Daemon, Atomic CAS Micro-Leases & Safe Execution Boundaries](docs/adr/0005-controlled-daemon-and-process-supervision.md) (Microsecond atomic CAS leases on `daemon_locks` and declarative whitelist handler enforcement)
 > - [ADR-0006: Dual-Track TOCTOU Semantics & Post-Mutation SHA-256 Fulfillment](docs/adr/0006-dual-track-mutation-fulfillment.md) (Why `implementation` / `test_generation` tasks commit post-mutation SHA-256 into `verified_sha256` while preserving pre-mutation baselines in `pointers`; live mesh case: `fc_1793100801409_4eedf544`)
 > - [ADR-0007: Role-Scoped MCP Surface, Overlap Detection, Zero-Write Proposal Mode & Remediation Envelopes](docs/adr/0007-scoped-mcp-surface-proposal-patch-and-remediation.md) (`ToolAnnotations`, `FERRYCAT_ROLE` scoping, active pointer overlap warnings, `write_mode: 'proposal'` + `apply_contract_patch`, and machine-branchable `remediation`)
+> - [ADR-0008: Terminal Storage Pruning, Conflict Patch Export & Ephemeral Git Worktree Isolation](docs/adr/0008-prune-patch-export-and-worktree-isolation.md) (`ferrycat prune`, `apply --export-patch`, and crash-resilient `isolation: 'worktree'` for >512KB / binary / build-verified mutations)
 > - [FerryCat Requirements Backlog & Roadmap](docs/roadmap.md)
 
 ---

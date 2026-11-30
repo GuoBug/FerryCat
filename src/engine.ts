@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  assertSafeExportPath,
   assertSafeGitPatch,
   assertSafePointerPath,
   assertSafeProposalPatch,
@@ -29,6 +30,8 @@ import type {
   DaemonLockRow,
   DispatchContractInput,
   DispatchContractResult,
+  ExportContractPatchInput,
+  ExportContractPatchResult,
   ExtendTtlInput,
   ExtendTtlResult,
   FailContractInput,
@@ -41,6 +44,9 @@ import type {
   PollNextTaskInput,
   PollNextTaskResult,
   ProposalDriftItem,
+  PruneContractsInput,
+  PruneContractsResult,
+  PruneTerminalStatus,
   ReleaseContractInput,
   ReleaseContractResult,
   ReleaseDaemonLeaseInput,
@@ -2183,6 +2189,33 @@ export class FerryCatEngine {
       );
     }
 
+    // REQ-CLI-08: Safe proposal patch export (works even when ALREADY_APPLIED or in PROPOSAL_CONFLICT).
+    // When invoked via applyContractPatch (MCP-accessible), export_patch_path must stay inside workspace_root.
+    if (input.export_patch_path !== undefined) {
+      const resolvedInsideWorkspace = assertSafePointerPath(
+        row.workspace_root,
+        input.export_patch_path
+      );
+      const expRes = this.exportContractPatch({
+        contract_id: row.id,
+        output_path: resolvedInsideWorkspace,
+        force: Boolean(input.force_export),
+        agent_id: input.agent_id,
+      });
+      return {
+        ok: expRes.ok,
+        contract_id: expRes.contract_id,
+        status: expRes.status,
+        dry_run: true,
+        proposed_patch_sha256: expRes.proposed_patch_sha256,
+        proposed_patch_bytes: expRes.proposed_patch_bytes,
+        exported_patch_path: expRes.exported_patch_path,
+        proposal_applied_at: expRes.proposal_applied_at ?? undefined,
+        ...(expRes.remediation ? { remediation: expRes.remediation } : {}),
+        message: expRes.message,
+      };
+    }
+
     if (row.status !== 'COMPLETED') {
       const isActiveStatus = row.status === 'SUBMITTED' || row.status === 'CLAIMED';
       return {
@@ -2413,7 +2446,7 @@ export class FerryCatEngine {
           remediation: {
             action: 'RESOLVE_PROPOSAL_CONFLICT',
             retryable: false,
-            hint: 'On-disk files drifted from the dispatched baseline SHA-256. Restore baseline files before applying, or re-dispatch a fresh proposal contract against the current working tree.',
+            hint: `On-disk files drifted from the dispatched baseline SHA-256. Restore baseline files before applying, export the patch via "ferrycat apply --id ${row.id} --export-patch ./pending.patch" for manual review, or re-dispatch a fresh proposal contract.`,
           },
           message: `Proposal patch rejected with PROPOSAL_CONFLICT for contract "${row.id}": ${driftedFiles.length} file(s) drifted from baseline [${driftedFiles.map((d) => d.path).join(', ')}]. Zero workspace files were modified.`,
         };
@@ -2898,6 +2931,226 @@ export class FerryCatEngine {
       .prepare('SELECT id, owner_token, heartbeat_at, expires_at, metadata_json FROM daemon_locks WHERE id = ?')
       .get(lockId) as unknown as DaemonLockRow | undefined;
     return row ?? null;
+  }
+
+  /**
+   * REQ-CLI-08: Safely export a contract's `proposed_patch` to a local `.patch` file without
+   * mutating workspace pointer files or `proposal_applied_at`. Enforces sensitive-file blacklist,
+   * symlink rejection, SHA-256 integrity check, and atomic write-rename (refusing overwrite unless `force` is true).
+   */
+  public exportContractPatch(input: ExportContractPatchInput): ExportContractPatchResult {
+    const row = this.db
+      .prepare(`SELECT * FROM contracts WHERE id = ?`)
+      .get(input.contract_id) as unknown as ContractRow | undefined;
+
+    if (!row) {
+      throw new Error(`Contract "${input.contract_id}" not found.`);
+    }
+
+    const callerIdentity = (input.agent_id ?? this.defaultAgentName ?? '').trim();
+    if (callerIdentity && callerIdentity !== row.requester_agent) {
+      throw new Error(
+        `Permission denied: proposal patch for contract "${row.id}" can only be exported by requester "${row.requester_agent}", but was attempted by "${callerIdentity}".`
+      );
+    }
+
+    const writeMode = resolveWriteMode(row);
+    if (writeMode !== 'proposal' || !row.proposed_patch || row.proposed_patch.trim().length === 0) {
+      return {
+        ok: false,
+        contract_id: row.id,
+        status: 'PRECONDITION_FAILED',
+        remediation: {
+          action: 'DO_NOT_RETRY',
+          retryable: false,
+          hint: 'Only contracts dispatched with write_mode="proposal" carrying a non-empty proposed_patch can be exported.',
+        },
+        message: `Cannot export proposal patch for contract "${row.id}": write_mode is "${writeMode}" and proposed_patch is ${row.proposed_patch ? 'present' : 'absent'}.`,
+      };
+    }
+
+    const patchBuf = Buffer.from(row.proposed_patch, 'utf8');
+    const computedSha = computeFullFileSha256(patchBuf);
+    if (row.proposed_patch_sha256 && computedSha !== row.proposed_patch_sha256) {
+      return {
+        ok: false,
+        contract_id: row.id,
+        status: 'PRECONDITION_FAILED',
+        remediation: {
+          action: 'DO_NOT_RETRY',
+          retryable: false,
+          hint: 'Stored proposed_patch_sha256 does not match recomputed SHA-256; refusing to export corrupted patch.',
+        },
+        message: `Integrity check failed for contract "${row.id}": stored proposed_patch_sha256 != recomputed SHA-256.`,
+      };
+    }
+
+    const safeDest = assertSafeExportPath(expandTilde(input.output_path), Boolean(input.force));
+    fs.mkdirSync(path.dirname(safeDest), { recursive: true });
+    const tmpDest = `${safeDest}.ferrycat-tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    const formattedPatch = row.proposed_patch.endsWith('\n')
+      ? row.proposed_patch
+      : `${row.proposed_patch}\n`;
+    fs.writeFileSync(tmpDest, formattedPatch, 'utf8');
+    try {
+      fs.renameSync(tmpDest, safeDest);
+    } catch (err) {
+      try {
+        fs.rmSync(tmpDest, { force: true });
+      } catch {
+        // ignore temp cleanup error
+      }
+      throw err;
+    }
+
+    return {
+      ok: true,
+      contract_id: row.id,
+      status: 'EXPORTED',
+      exported_patch_path: safeDest,
+      proposed_patch_sha256: computedSha,
+      proposed_patch_bytes: patchBuf.byteLength,
+      proposal_applied_at: row.proposal_applied_at ?? null,
+      message: `Exported proposed_patch (${patchBuf.byteLength} bytes, sha256: ${computedSha.slice(0, 16)}...) for contract "${row.id}" to "${safeDest}".`,
+    };
+  }
+
+  /**
+   * REQ-OPS-01: Prune or strip large text blobs on terminal contracts older than `older_than_ms`.
+   * Hard safety redline: NEVER touches active contracts (`SUBMITTED` / `CLAIMED`) or `daemon_locks`.
+   */
+  public pruneContracts(
+    input: PruneContractsInput = {},
+    nowMs: number = Date.now()
+  ): PruneContractsResult {
+    const ALLOWED_TERMINAL_STATUSES: ReadonlySet<PruneTerminalStatus> = new Set([
+      'COMPLETED',
+      'POINTER_STALE',
+      'VALIDATION_FAILED',
+      'TIMED_OUT',
+      'FAILED',
+    ]);
+
+    const defaultFourteenDaysMs = 14 * 24 * 60 * 60 * 1000;
+    const olderThanMs = input.older_than_ms !== undefined ? input.older_than_ms : defaultFourteenDaysMs;
+    if (!Number.isFinite(olderThanMs) || olderThanMs < 0) {
+      throw new Error(`Invalid older_than_ms "${String(olderThanMs)}": must be a non-negative integer.`);
+    }
+
+    let targetStatuses: PruneTerminalStatus[];
+    if (input.statuses && input.statuses.length > 0) {
+      for (const st of input.statuses) {
+        if (!ALLOWED_TERMINAL_STATUSES.has(st)) {
+          throw new Error(
+            `Refusing to prune non-terminal status "${String(st)}": only COMPLETED, POINTER_STALE, VALIDATION_FAILED, TIMED_OUT, and FAILED can be pruned.`
+          );
+        }
+      }
+      targetStatuses = Array.from(new Set(input.statuses));
+    } else {
+      targetStatuses = Array.from(ALLOWED_TERMINAL_STATUSES);
+    }
+
+    const dryRun = Boolean(input.dry_run);
+    const stripBlobs = Boolean(input.strip_blobs);
+    const wantVacuum = Boolean(input.vacuum);
+    const mode: 'DELETE_ROWS' | 'STRIP_BLOBS' = stripBlobs ? 'STRIP_BLOBS' : 'DELETE_ROWS';
+    const cutoffTimestamp = nowMs - olderThanMs;
+
+    const measureDbDiskSize = (): number => {
+      if (this.dbPath === ':memory:') return 0;
+      let total = 0;
+      for (const candidate of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) {
+        try {
+          if (fs.existsSync(candidate)) {
+            total += fs.statSync(candidate).size;
+          }
+        } catch {
+          // ignore transient stat error
+        }
+      }
+      return total;
+    };
+
+    const dbSizeBefore = measureDbDiskSize();
+    const placeholders = targetStatuses.map(() => '?').join(', ');
+    const blobFilterSql = stripBlobs
+      ? ` AND (git_patch IS NOT NULL OR proposed_patch IS NOT NULL OR salvaged_result_json IS NOT NULL)`
+      : '';
+    const whereSql =
+      `WHERE status IN (${placeholders}) AND status NOT IN ('SUBMITTED', 'CLAIMED') ` +
+      `AND COALESCE(completed_at, created_at) <= ?${blobFilterSql}`;
+
+    const matchedRows = this.db
+      .prepare(
+        `SELECT status,
+                COALESCE(OCTET_LENGTH(git_patch), 0) +
+                COALESCE(OCTET_LENGTH(proposed_patch), 0) +
+                COALESCE(OCTET_LENGTH(salvaged_result_json), 0) AS blob_bytes
+         FROM contracts
+         ${whereSql}`
+      )
+      .all(...targetStatuses, cutoffTimestamp) as Array<{ status: string; blob_bytes: number }>;
+
+    const statusBreakdown: Record<string, number> = {};
+    let reclaimedBlobBytes = 0;
+    for (const r of matchedRows) {
+      statusBreakdown[r.status] = (statusBreakdown[r.status] ?? 0) + 1;
+      reclaimedBlobBytes += Number(r.blob_bytes ?? 0);
+    }
+
+    const matchedCount = matchedRows.length;
+    let affectedCount = 0;
+    let vacuumed = false;
+
+    if (!dryRun && matchedCount > 0) {
+      if (stripBlobs) {
+        const upd = this.db
+          .prepare(
+            `UPDATE contracts
+             SET git_patch = NULL,
+                 proposed_patch = NULL,
+                 salvaged_result_json = NULL
+             ${whereSql}`
+          )
+          .run(...targetStatuses, cutoffTimestamp);
+        affectedCount = Number(upd.changes);
+      } else {
+        const del = this.db
+          .prepare(`DELETE FROM contracts ${whereSql}`)
+          .run(...targetStatuses, cutoffTimestamp);
+        affectedCount = Number(del.changes);
+      }
+
+      if (wantVacuum && affectedCount > 0 && this.dbPath !== ':memory:') {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        this.db.exec('VACUUM;');
+        vacuumed = true;
+      }
+    }
+
+    const dbSizeAfter = measureDbDiskSize();
+    const actionVerb = dryRun
+      ? `Dry-run matched ${matchedCount}`
+      : stripBlobs
+        ? `Stripped blobs from ${affectedCount}`
+        : `Deleted ${affectedCount}`;
+
+    return {
+      ok: true,
+      dry_run: dryRun,
+      mode,
+      older_than_ms: olderThanMs,
+      cutoff_timestamp: cutoffTimestamp,
+      matched_count: matchedCount,
+      affected_count: dryRun ? 0 : affectedCount,
+      reclaimed_blob_bytes: reclaimedBlobBytes,
+      vacuumed,
+      db_size_before_bytes: dbSizeBefore,
+      db_size_after_bytes: dbSizeAfter,
+      status_breakdown: statusBreakdown,
+      message: `${actionVerb} terminal contract(s) (reclaimable blob payload: ${reclaimedBlobBytes} bytes${vacuumed ? '; WAL truncated & VACUUM completed' : ''}). Active contracts (SUBMITTED/CLAIMED) untouched.`,
+    };
   }
 
   public close(): void {

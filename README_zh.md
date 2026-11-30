@@ -333,6 +333,18 @@ npx ferrycat daemon --config ./ferrycat.config.json
 npx ferrycat daemon --agent workbuddy --once
 ```
 
+### 6. 存储空间回收、冲突补丁导出与 Git Worktree 隔离执行（ADR-0008）
+```bash
+# 清理超过 14 天的终态工单大文本补丁并收缩磁盘页（绝不触碰活跃 SUBMITTED/CLAIMED 工单）
+npx ferrycat prune --older-than 14d --strip-blobs --vacuum
+
+# 遇到 PROPOSAL_CONFLICT 时一键将库内补丁安全导出为本地文件供审阅合入
+npx ferrycat apply --id <CONTRACT_ID> --export-patch ./pending.patch
+
+# 在临时分离 Git Worktree 中隔离运行子进程（支持编译自检、>512KB 重构与二进制产物）
+npx ferrycat worker --agent workbuddy --mode=exec --once --isolation worktree --exec-file ./handler.cjs
+```
+
 ---
 
 ## 暴露的 MCP 工具契约与角色治理面 (ADR-0007)
@@ -364,6 +376,7 @@ npx ferrycat daemon --agent workbuddy --once
 > - [ADR-0005: 受控守护进程、短事务 CAS 租约与安全执行边界](docs/adr/0005-controlled-daemon-and-process-supervision_zh.md)（微秒级原子 CAS 租约如何防死锁、声明式 handler 如何将任意 Shell 注入面彻底收敛）
 > - [ADR-0006: 读写双轨 TOCTOU 语义与变更型任务双哈希交单存证协议](docs/adr/0006-dual-track-mutation-fulfillment_zh.md)（为什么 `implementation` / `test_generation` 任务在 `pointers` 保留修改前基线并在 `verified_sha256` 落库修改后产物哈希；实战案例：`fc_1793100801409_4eedf544`）
 > - [ADR-0007: 按角色裁剪的 MCP 工具面、活跃指针冲突预警、零改盘提案模式与结构化自愈信封](docs/adr/0007-scoped-mcp-surface-proposal-patch-and-remediation_zh.md)（`ToolAnnotations`、`FERRYCAT_ROLE` 角色裁剪、并发重叠预警、`write_mode: 'proposal'` + `apply_contract_patch` 闭环及机器可分支 `remediation`）
+> - [ADR-0008: 终态存储清理、冲突补丁安全导出与受控临时 Git Worktree 隔离执行器](docs/adr/0008-prune-patch-export-and-worktree-isolation_zh.md)（`ferrycat prune`、`apply --export-patch` 以及支持超 512KB / 二进制产物与崩溃孤儿回收的 `isolation: 'worktree'`）
 > - [FerryCat 演进路线图 (Roadmap)](docs/roadmap_zh.md)
 
 ---

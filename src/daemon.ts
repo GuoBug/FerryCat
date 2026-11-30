@@ -23,6 +23,7 @@ import {
 } from './schemas.js';
 import { executeTaskAndFulfill, terminateActiveChildrenSync } from './supervisor.js';
 import type { PollNextTaskResult } from './types.js';
+import { cleanupIsolatedWorktree } from './worktree.js';
 
 export interface DaemonOptions {
   configPath?: string;
@@ -39,6 +40,7 @@ export interface DaemonOptions {
 
 export type DaemonJournalEvent =
   | 'TASK_DISPATCHING'
+  | 'WORKTREE_CREATED'
   | 'CHILD_SPAWNED'
   | 'TASK_SETTLED'
   | 'CRASH_RECOVERED';
@@ -64,6 +66,9 @@ export interface DaemonJournalEntry {
   target_agent: string;
   task_type?: string;
   write_mode?: string;
+  isolation?: string;
+  workspace_root?: string;
+  worktree_path?: string;
   claim_token?: string;
   exec_file?: string;
   child_pid?: number | null;
@@ -80,6 +85,7 @@ export interface JournalRecoveryItem {
   previous_owner_token: string;
   previous_pid: number;
   child_pid?: number | null;
+  worktree_cleaned?: boolean;
   action: JournalRecoveryAction;
 }
 
@@ -620,6 +626,9 @@ export class FerryCatDaemon {
         target_agent: string;
         task_type?: string;
         write_mode?: string;
+        isolation?: string;
+        workspace_root?: string;
+        worktree_path?: string;
         claim_token?: string;
         exec_file?: string;
         daemon_owner_token: string;
@@ -640,12 +649,33 @@ export class FerryCatDaemon {
           target_agent: entry.target_agent,
           task_type: entry.task_type,
           write_mode: entry.write_mode,
+          isolation: entry.isolation,
+          workspace_root: entry.workspace_root,
           claim_token: entry.claim_token,
           exec_file: entry.exec_file,
           daemon_owner_token: entry.daemon_owner_token,
           daemon_pid: entry.daemon_pid,
           settled: false,
         });
+      } else if (entry.event === 'WORKTREE_CREATED') {
+        const existing = inFlightMap.get(key);
+        if (existing) {
+          existing.worktree_path = entry.worktree_path;
+          existing.isolation = entry.isolation ?? 'worktree';
+          if (entry.workspace_root) existing.workspace_root = entry.workspace_root;
+        } else {
+          inFlightMap.set(key, {
+            contract_id: entry.contract_id,
+            target_agent: entry.target_agent,
+            isolation: entry.isolation ?? 'worktree',
+            workspace_root: entry.workspace_root,
+            worktree_path: entry.worktree_path,
+            claim_token: entry.claim_token,
+            daemon_owner_token: entry.daemon_owner_token,
+            daemon_pid: entry.daemon_pid,
+            settled: false,
+          });
+        }
       } else if (entry.event === 'CHILD_SPAWNED') {
         const existing = inFlightMap.get(key);
         if (existing) {
@@ -676,10 +706,31 @@ export class FerryCatDaemon {
     const recovered: JournalRecoveryItem[] = [];
 
     for (const [, flight] of inFlightMap.entries()) {
-      if (flight.settled) continue;
       if (flight.daemon_owner_token === this.ownerToken) continue;
 
+      const childAliveNow = Boolean(
+        flight.child_pid && flight.child_pid !== process.pid && isProcessAlive(flight.child_pid)
+      );
+      const predecessorAliveNow = Boolean(
+        flight.daemon_pid && flight.daemon_pid !== process.pid && isProcessAlive(flight.daemon_pid)
+      );
+
+      // Even on previously settled/quarantined entries, sweep any lingering temp worktree once dead
+      if (flight.settled) {
+        if (flight.worktree_path && fs.existsSync(flight.worktree_path) && !childAliveNow && !predecessorAliveNow) {
+          cleanupIsolatedWorktree(flight.workspace_root ?? '', flight.worktree_path);
+        }
+        continue;
+      }
+
       let action: JournalRecoveryAction = 'ALREADY_SETTLED';
+      let worktreeCleaned: boolean | undefined;
+
+      // ADR-0008: Reclaim orphaned ephemeral git worktree once the orphaned child is confirmed dead
+      if (flight.worktree_path && !childAliveNow && !predecessorAliveNow) {
+        const wtRes = cleanupIsolatedWorktree(flight.workspace_root ?? '', flight.worktree_path);
+        worktreeCleaned = wtRes.cleaned;
+      }
 
       try {
         const snap = this.engine.getLeaseSnapshot(flight.contract_id);
@@ -716,9 +767,11 @@ export class FerryCatDaemon {
           const effectiveToken = flight.claim_token ?? snap.claim_token ?? undefined;
           const effectiveTaskType = flight.task_type ?? snap.task_type;
           const effectiveWriteMode = flight.write_mode ?? snap.write_mode ?? 'direct';
+          const isIsolatedWorktree = flight.isolation === 'worktree';
           const isDirectMutationTask =
             (effectiveTaskType === 'implementation' || effectiveTaskType === 'test_generation') &&
-            effectiveWriteMode !== 'proposal';
+            effectiveWriteMode !== 'proposal' &&
+            !isIsolatedWorktree;
 
           const childAlive = Boolean(
             flight.child_pid && flight.child_pid !== process.pid && isProcessAlive(flight.child_pid)
@@ -845,6 +898,7 @@ export class FerryCatDaemon {
         previous_owner_token: flight.daemon_owner_token,
         previous_pid: flight.daemon_pid,
         child_pid: flight.child_pid ?? null,
+        ...(worktreeCleaned !== undefined ? { worktree_cleaned: worktreeCleaned } : {}),
         action,
       });
     }
@@ -1155,20 +1209,22 @@ export class FerryCatDaemon {
       claim_token: contract.claim_token,
     };
 
-    // Write-ahead journal before spawning child (Phase 3 Step 2)
+    // Write-ahead journal before spawning child (Phase 3 Step 2 + ADR-0008 worktree tracking)
     this.appendJournalEntry({
       event: 'TASK_DISPATCHING',
       contract_id: contract.contract_id,
       target_agent: contract.target_agent,
       task_type: contract.task_type,
       write_mode: contract.write_mode,
+      isolation: handler.isolation ?? 'none',
+      workspace_root: contract.workspace_root,
       claim_token: contract.claim_token,
       exec_file: handler.exec_file,
     });
 
     let settledStatus = 'ABORTED';
     try {
-      // Forward configured args and pass_env (contract's own exec_ttl_sec is authoritative)
+      // Forward configured args, pass_env, and isolation (contract's own exec_ttl_sec is authoritative)
       const execResult = await executeTaskAndFulfill(
         this.engine,
         contract,
@@ -1177,10 +1233,21 @@ export class FerryCatDaemon {
           passEnv: handler.pass_env,
           args: handler.args,
           delivery: handler.delivery,
+          isolation: handler.isolation,
         },
         {
           onEvent: (ev) => {
-            if (ev.event === 'CHILD_SPAWNED') {
+            if (ev.event === 'WORKTREE_CREATED') {
+              this.appendJournalEntry({
+                event: 'WORKTREE_CREATED',
+                contract_id: contract.contract_id,
+                target_agent: contract.target_agent,
+                claim_token: contract.claim_token,
+                isolation: 'worktree',
+                workspace_root: contract.workspace_root,
+                worktree_path: String(ev.worktree_path ?? ''),
+              });
+            } else if (ev.event === 'CHILD_SPAWNED') {
               this.appendJournalEntry({
                 event: 'CHILD_SPAWNED',
                 contract_id: contract.contract_id,

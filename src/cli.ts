@@ -21,6 +21,7 @@ import {
   FulfillContractSchema,
   InspectMeshStateSchema,
   PollNextTaskSchema,
+  PruneContractsSchema,
   ReleaseContractSchema,
   VerifyContractSchema,
   WorkerCommandSchema,
@@ -54,6 +55,7 @@ Commands:
   extend      Heartbeat renewal of execution window for a CLAIMED contract (max 5 extensions)
   fail        Explicitly mark a CLAIMED contract you hold as terminal FAILED with reason
   inspect     Query contracts (renders concise table by default; pass --json for raw JSON)
+  prune       Reclaim storage on old terminal contracts (--older-than, --strip-blobs, --vacuum)
   worker      Run background watcher, single-shot claim, or automated script execution
   daemon      Run multi-tenant production daemon with CAS micro-lease and declarative handlers (ADR-0005)
   demo        Zero-config sandbox walkthrough of the full contract lifecycle (no MCP setup needed)
@@ -138,21 +140,27 @@ Examples:
   ferrycat-cli fulfill --id fc_123 --agent workbuddy --token <token> --summary "Proposed fix" --proposed-patch-file fix.patch
   cat fulfill.json | ferrycat-cli fulfill --agent workbuddy -`,
 
-  apply: `Usage: ferrycat-cli apply --id <contract_id> [--agent <requester_id>] [--dry-run] [--file <path|->] ['{...}']
+  apply: `Usage: ferrycat-cli apply --id <contract_id> [--agent <requester_id>] [--dry-run] [--export-patch <file> [--force]] [--file <path|->] ['{...}']
 
 Verifies the cryptographic dispatch baseline SHA-256 lock and atomically applies a COMPLETED
 contract's proposed_patch via git apply (ADR-0007). Refuses with PROPOSAL_CONFLICT if any baseline
 file drifted on disk (zero fuzzy merging, zero overwrites).
 
+Pass --export-patch <file> (REQ-CLI-08) to safely export the stored proposed_patch to a local file
+without mutating workspace pointers (even when the contract hit PROPOSAL_CONFLICT or ALREADY_APPLIED).
+
 Options:
-  --id <contract_id>    COMPLETED proposal contract ID to apply (required)
-  --agent <id>          Optional requester agent identifier for audit attribution
-  --dry-run             Verify baseline SHA-256 lock and run "git apply --check" without writing to disk
-  --file <path | ->     JSON payload file path, or "-" to read from stdin
+  --id <contract_id>      Proposal contract ID to apply or export (required)
+  --agent <id>            Optional requester agent identifier for authorization & audit attribution
+  --dry-run               Verify baseline SHA-256 lock and run "git apply --check" without writing to disk
+  --export-patch <file>   Safely export proposed_patch to <file> (blocks sensitive paths & overwrites unless --force)
+  --force                 Allow --export-patch to overwrite an existing non-sensitive regular file
+  --file <path | ->       JSON payload file path, or "-" to read from stdin
 
 Examples:
   ferrycat-cli apply --id fc_123 --dry-run
-  ferrycat-cli apply --id fc_123 --agent antigravity`,
+  ferrycat-cli apply --id fc_123 --agent antigravity
+  ferrycat-cli apply --id fc_123 --export-patch ./pending.patch`,
 
   release: `Usage: ferrycat-cli release --id <contract_id> [--agent <worker_id>] [--token <claim_token>] [--reason <text>]
 
@@ -214,7 +222,25 @@ Examples:
   ferrycat-cli inspect --target workbuddy --status ACTIVE
   ferrycat-cli inspect --id fc_123 --json`,
 
-  worker: `Usage: ferrycat-cli worker [--agent <id>] [--mode <watch|claim|exec>] [--once] [--interval <ms>] [--exec <cmd>] [--exec-file <script>] [--pass-env <NAME>] [--delivery <auto|envelope>]
+  prune: `Usage: ferrycat-cli prune [--older-than <duration>] [--status <STATUS[,STATUS]>] [--strip-blobs] [--vacuum] [--dry-run]
+
+Reclaims SQLite storage on historical terminal contracts (REQ-OPS-01).
+Safety redline: NEVER touches active contracts (SUBMITTED or CLAIMED) or daemon_locks leases.
+
+Options:
+  --older-than <duration>  Age threshold using ms | s | m | h | d | w units, or "0" (default: 14d)
+  --status <list>          Optional comma-separated terminal statuses:
+                           COMPLETED | POINTER_STALE | VALIDATION_FAILED | TIMED_OUT | FAILED
+  --strip-blobs            Clear git_patch / proposed_patch / salvaged_result_json while retaining row metadata & SHA-256 hashes
+  --vacuum                 Run WAL TRUNCATE checkpoint + SQLite VACUUM after pruning
+  --dry-run                Preview matched contract count and reclaimable blob bytes without mutating mesh.db
+
+Examples:
+  ferrycat-cli prune --older-than 14d --dry-run
+  ferrycat-cli prune --older-than 7d --strip-blobs --vacuum
+  ferrycat-cli prune --older-than 30d --status COMPLETED,FAILED --vacuum`,
+
+  worker: `Usage: ferrycat-cli worker [--agent <id>] [--mode <watch|claim|exec>] [--once] [--interval <ms>] [--exec <cmd>] [--exec-file <script>] [--isolation <none|worktree>] [--pass-env <NAME>] [--delivery <auto|envelope>]
 
 Runs the FerryCat CLI worker in watcher, single-claim, or automated execution mode.
 
@@ -228,6 +254,10 @@ Options:
   --interval <ms>           Polling interval in milliseconds for persistent loop (>= 100, default: 1000)
   --exec-file <script>      Recommended: script file (.js/.mjs/.cjs/.ts/.ps1/.sh) executed directly via execFile without shell interpolation
   --exec <cmd>              Shell command to run on claim (UNSAFE: executes via system shell, contract JSON piped via stdin)
+  --isolation <none|worktree>
+                            ADR-0008 execution isolation mode:
+                              none:     execute against workspace_root directly (default)
+                              worktree: execute inside an ephemeral detached git worktree under os.tmpdir()
   --pass-env <NAME>         Forward an extra host env var into the child (repeatable)
   --delivery <auto|envelope>
                             How child stdout becomes the deliverable (REQ-ENG-04):
@@ -420,6 +450,28 @@ function requireFlagValue(flag: string, value: string | undefined): string {
   return value;
 }
 
+function parseDurationMs(raw: string): number {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === '0') return 0;
+  const match = trimmed.match(/^(\d+)(ms|s|m|h|d|w)$/);
+  if (!match) {
+    throw new Error(
+      `Invalid --older-than duration "${raw}": expected "<number><ms|s|m|h|d|w>" (e.g. "14d", "24h", "30m", "0s").`
+    );
+  }
+  const amount = Number(match[1]);
+  const unit = match[2];
+  const multipliers: Record<string, number> = {
+    ms: 1,
+    s: 1000,
+    m: 60 * 1000,
+    h: 60 * 60 * 1000,
+    d: 24 * 60 * 60 * 1000,
+    w: 7 * 24 * 60 * 60 * 1000,
+  };
+  return amount * multipliers[unit];
+}
+
 interface ParsedCliArgs {
   command: string;
   helpRequested: boolean;
@@ -511,15 +563,43 @@ function parseArgs(argv: string[]): ParsedCliArgs {
     } else if (token === '--token' || token === '--claim-token') {
       flagOverrides.claim_token = requireFlagValue(token, rest[++i]);
     } else if (token === '--status') {
-      // Dual purpose: `inspect --status <STATUS>` filters by contract status, while
-      // `daemon --status` is a bare boolean that prints lease + journal health.
+      // Tri-purpose: `inspect --status <STATUS>`, `prune --status <S1,S2>`, or `daemon --status` boolean.
       const next = rest[i + 1];
       if (next !== undefined && !next.startsWith('-')) {
-        flagOverrides.status = next;
+        if (command === 'prune') {
+          const existing = (flagOverrides.statuses as string[] | undefined) ?? [];
+          existing.push(
+            ...next
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          );
+          flagOverrides.statuses = existing;
+        } else {
+          flagOverrides.status = next;
+        }
         i += 1;
       } else {
         flagOverrides.status = true;
       }
+    } else if (token === '--export-patch') {
+      const expPath = requireFlagValue('--export-patch', rest[++i]).trim();
+      if (!expPath) {
+        throw new Error('Invalid --export-patch value: file path cannot be empty.');
+      }
+      flagOverrides.export_patch_path = expPath;
+    } else if (token === '--older-than') {
+      flagOverrides.older_than_ms = parseDurationMs(requireFlagValue('--older-than', rest[++i]));
+    } else if (token === '--strip-blobs') {
+      flagOverrides.strip_blobs = true;
+    } else if (token === '--vacuum') {
+      flagOverrides.vacuum = true;
+    } else if (token === '--isolation') {
+      const isoVal = requireFlagValue('--isolation', rest[++i]).trim();
+      if (isoVal !== 'none' && isoVal !== 'worktree') {
+        throw new Error(`Invalid --isolation "${isoVal}": expected "none" or "worktree" (ADR-0008).`);
+      }
+      flagOverrides.isolation = isoVal;
     } else if (token === '--reason') {
       flagOverrides.reason = requireFlagValue('--reason', rest[++i]);
     } else if (token === '--summary') {
@@ -1080,12 +1160,40 @@ async function main(): Promise<void> {
       }
       case 'apply': {
         engine = new FerryCatEngine();
-        const applyRes = engine.applyContractPatch(ApplyContractPatchSchema.parse(data));
-        output = applyRes;
-        console.log(JSON.stringify(applyRes, null, 2));
-        if (!applyRes.ok) {
-          process.exitCode = 1;
+        if (typeof data.export_patch_path === 'string') {
+          const parsedBase = ApplyContractPatchSchema.pick({
+            contract_id: true,
+            agent_id: true,
+          }).parse({
+            contract_id: data.contract_id,
+            ...(data.agent_id !== undefined ? { agent_id: data.agent_id } : {}),
+          });
+          const expRes = engine.exportContractPatch({
+            contract_id: parsedBase.contract_id,
+            output_path: data.export_patch_path,
+            force: Boolean(data.force || data.force_export),
+            agent_id: parsedBase.agent_id,
+          });
+          output = expRes;
+          console.log(JSON.stringify(expRes, null, 2));
+          if (!expRes.ok) {
+            process.exitCode = 1;
+          }
+        } else {
+          const applyRes = engine.applyContractPatch(ApplyContractPatchSchema.parse(data));
+          output = applyRes;
+          console.log(JSON.stringify(applyRes, null, 2));
+          if (!applyRes.ok) {
+            process.exitCode = 1;
+          }
         }
+        break;
+      }
+      case 'prune': {
+        engine = new FerryCatEngine();
+        const pruneRes = engine.pruneContracts(PruneContractsSchema.parse(data));
+        output = pruneRes;
+        console.log(JSON.stringify(pruneRes, null, 2));
         break;
       }
       case 'inspect': {
@@ -1175,6 +1283,7 @@ async function main(): Promise<void> {
           execFile: validated.exec_file,
           passEnv: validated.pass_env,
           delivery: validated.delivery,
+          isolation: validated.isolation,
         };
 
         engine = new FerryCatEngine();
@@ -1304,7 +1413,7 @@ async function main(): Promise<void> {
       }
       default:
         throw new Error(
-          `Unknown subcommand "${command}". Supported commands: dispatch, poll, verify, fulfill, apply, release, extend, fail, inspect, worker, daemon, demo, init. Run "ferrycat-cli --help" for usage.`
+          `Unknown subcommand "${command}". Supported commands: dispatch, poll, verify, fulfill, apply, release, extend, fail, inspect, prune, worker, daemon, demo, init. Run "ferrycat-cli --help" for usage.`
         );
     }
   } catch (err) {

@@ -368,6 +368,52 @@ export const ApplyContractPatchShape = {
     .describe(
       'When true, verifies the cryptographic baseline SHA-256 lock and runs `git apply --check` without modifying any workspace files or database state (default: false).'
     ),
+  export_patch_path: z
+    .string()
+    .min(1)
+    .max(1024)
+    .optional()
+    .describe(
+      'Optional local file path to safely export proposed_patch for manual inspection or conflict resolution without applying to the workspace (REQ-CLI-08).'
+    ),
+  force_export: z
+    .boolean()
+    .optional()
+    .describe('When true with export_patch_path, allows overwriting an existing non-sensitive file (default: false).'),
+};
+
+export const PruneTerminalStatusEnum = z.enum([
+  'COMPLETED',
+  'POINTER_STALE',
+  'VALIDATION_FAILED',
+  'TIMED_OUT',
+  'FAILED',
+]);
+
+export const PruneContractsShape = {
+  older_than_ms: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe('Prune terminal contracts older than this age in milliseconds (default: 14 days).'),
+  statuses: z
+    .array(PruneTerminalStatusEnum)
+    .min(1)
+    .optional()
+    .describe('Optional subset of terminal statuses to prune. SUBMITTED and CLAIMED are strictly excluded.'),
+  strip_blobs: z
+    .boolean()
+    .optional()
+    .describe('Null out large patch/salvage text blobs while retaining contract audit metadata rows (default: false).'),
+  dry_run: z
+    .boolean()
+    .optional()
+    .describe('Preview matched contract count and reclaimable bytes without mutating SQLite (default: false).'),
+  vacuum: z
+    .boolean()
+    .optional()
+    .describe('Run WAL truncate checkpoint and SQLite VACUUM after pruning (default: false).'),
 };
 
 export const DispatchContractSchema = z.object(DispatchContractShape);
@@ -379,6 +425,7 @@ export const ExtendTtlSchema = z.object(ExtendTtlShape);
 export const FailContractSchema = z.object(FailContractShape);
 export const InspectMeshStateSchema = z.object(InspectMeshStateShape);
 export const ApplyContractPatchSchema = z.object(ApplyContractPatchShape);
+export const PruneContractsSchema = z.object(PruneContractsShape).strict();
 
 export const WorkerCommandShape = {
   agent_id: z
@@ -430,6 +477,12 @@ export const WorkerCommandShape = {
     .describe(
       'REQ-ENG-04 stdout delivery mode: "auto" (default; envelope, legacy result_summary/structured_output keys, or plain text) or "envelope" (only {"ferrycat_delivery": {...}} is accepted).'
     ),
+  isolation: z
+    .enum(['none', 'worktree'])
+    .optional()
+    .describe(
+      'ADR-0008 execution isolation mode: "none" (default; runs against workspace_root) or "worktree" (runs inside an ephemeral detached git worktree and harvests patches or validated file changes).'
+    ),
 };
 
 export const WorkerCommandSchema = z.object(WorkerCommandShape).strict();
@@ -444,6 +497,7 @@ export const HandlerDefinitionSchema = z
     pass_env: z.array(z.string().min(1).max(128)).optional(),
     args: z.array(z.string()).optional(),
     delivery: z.enum(['auto', 'envelope']).optional(),
+    isolation: z.enum(['none', 'worktree']).optional(),
   })
   .strict();
 

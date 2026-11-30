@@ -17,6 +17,13 @@ import path from 'node:path';
 import { expandTilde, type FerryCatEngine } from './engine.js';
 import { FulfillContractSchema } from './schemas.js';
 import { parseExecDelivery, type DeliveryMode, type DeliverySource } from './delivery.js';
+import type { IsolationMode } from './types.js';
+import {
+  cleanupIsolatedWorktree,
+  harvestWorktreeChanges,
+  prepareIsolatedWorktree,
+  type IsolatedWorktreeSession,
+} from './worktree.js';
 
 export interface ContractPayload {
   contract_id: string;
@@ -47,6 +54,11 @@ export interface ExecSpec {
    * explicit envelope and fails the contract otherwise.
    */
   delivery?: DeliveryMode;
+  /**
+   * ADR-0008 (REQ-ENG-05): Execution isolation mode. When 'worktree', runs the child inside
+   * an ephemeral detached git worktree under os.tmpdir() and harvests patches or validated file changes.
+   */
+  isolation?: IsolationMode;
 }
 
 export interface SupervisorOptions {
@@ -75,6 +87,9 @@ export interface ExecutionResult {
   /** REQ-ENG-04: which stdout shape was accepted as the deliverable. */
   delivery_source?: DeliverySource;
   delivery_warnings?: string[];
+  /** ADR-0008: isolated worktree cleanup & synced paths telemetry. */
+  worktree_cleaned?: boolean;
+  synced_paths?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -373,234 +388,275 @@ export async function executeTaskAndFulfill(
   const maxBuffer = opts.maxBufferBytes ?? 10 * 1024 * 1024;
   const label = spec.execFile ?? spec.execCmd ?? 'exec';
   const token = contract.claim_token;
+  const wantWorktree = spec.isolation === 'worktree';
 
-  const { env, dropped } = buildChildEnv(contract, spec.passEnv ?? []);
-  emit({ event: 'ENV_SANITIZED', dropped_vars: dropped, passed_explicitly: spec.passEnv?.length ?? 0 });
-
-  const target = resolveExecTarget(spec, contract.workspace_root);
-  let child: ChildProcess;
-  try {
-    child = spawn(target.command, target.args, {
-      env,
-      shell: target.shell,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32',
-      windowsHide: true,
-    });
-  } catch (spawnErr) {
-    return failAfterExit(
-      `External exec command failed to start: ${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)}`
-    );
-  }
-
-  let resolveClosed!: () => void;
-  const closedPromise = new Promise<void>((r) => (resolveClosed = r));
-  const sup: SupervisedChild = {
-    child,
-    pid: child.pid,
-    startedAt: Date.now(),
-    closed: false,
-    closedPromise,
-  };
-  activeChildren.add(sup);
-  emit({ event: 'CHILD_SPAWNED', pid: sup.pid ?? null, started_at: sup.startedAt, tick_ms: tickMs });
-
+  let salvaged = false;
   let stdout = '';
   let stderr = '';
   let stdoutBytes = 0;
-  let abort: { kind: AbortKind; reason: string } | null = null;
-  let salvaged = false;
-  let windowEndsAt = (contract.claimed_at ?? Date.now()) + ttlMs;
-  let budgetExhausted = false;
-  let tickTimer: NodeJS.Timeout | undefined;
-  let guardTimer: NodeJS.Timeout | undefined;
+  let worktreeSession: IsolatedWorktreeSession | null = null;
+  let worktreeCleaned: boolean | undefined;
 
-  const exitInfo = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>(
-    (resolve) => {
-      let settled = false;
-      const settle = (v: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => {
-        if (settled) return;
-        settled = true;
-        sup.closed = true;
-        resolveClosed();
-        resolve(v);
-      };
-      child.on('error', (error) => settle({ code: null, signal: null, error }));
-      child.on('close', (code, signal) => settle({ code, signal }));
-    }
-  );
+  // Resolve script target against the original host workspace BEFORE entering an isolated worktree
+  // so untracked local handler scripts (e.g. ./scripts/handler.cjs) remain resolvable.
+  const target = resolveExecTarget(spec, contract.workspace_root);
 
-  const stopTimers = () => {
-    if (tickTimer) clearInterval(tickTimer);
-    if (guardTimer) clearTimeout(guardTimer);
-    tickTimer = undefined;
-    guardTimer = undefined;
-  };
-
-  const salvageNow = (source: string) => {
-    if (!stdout && !stderr) return;
+  if (wantWorktree) {
     try {
-      const ok = engine.recordSalvage({
-        contract_id: contract.contract_id,
-        agent_id: contract.target_agent,
-        claim_token: token,
-        salvage: {
-          source,
-          captured_at: Date.now(),
-          pid: sup.pid ?? null,
-          started_at: sup.startedAt,
-          stdout_bytes: stdoutBytes,
-          truncated: stdout.length > SALVAGE_TAIL_CHARS,
-          stdout_tail: stdout.slice(-SALVAGE_TAIL_CHARS),
-          stderr_tail: stderr.slice(-16 * 1024),
-        },
+      worktreeSession = prepareIsolatedWorktree(contract);
+      emit({
+        event: 'WORKTREE_CREATED',
+        worktree_path: worktreeSession.worktreeRoot,
+        effective_workspace_root: worktreeSession.effectiveWorkspaceRoot,
+        repo_root: worktreeSession.repoRoot,
+        head_sha: worktreeSession.headSha,
       });
-      salvaged = salvaged || ok;
-    } catch (err) {
-      emit({ event: 'SALVAGE_FAILED', error: err instanceof Error ? err.message : String(err) });
+    } catch (wtErr) {
+      const wtMsg = wtErr instanceof Error ? wtErr.message : String(wtErr);
+      emit({ event: 'WORKTREE_ERROR', error: wtMsg });
+      return failAfterExit(`Isolated git worktree setup failed: ${wtMsg}`);
     }
-  };
+  }
 
-  const triggerAbort = (kind: AbortKind, reason: string) => {
-    if (abort) return;
-    abort = { kind, reason };
-    stopTimers();
-    salvageNow(kind);
-    emit({ event: 'CHILD_TERMINATING', kind, reason });
-    void terminateProcessTree(sup, graceMs).then((r) => emit({ event: 'CHILD_TERMINATED', ...r }));
-  };
+  try {
+    const childContract: ContractPayload = worktreeSession
+      ? { ...contract, workspace_root: worktreeSession.effectiveWorkspaceRoot }
+      : contract;
 
-  const armGuard = () => {
-    if (guardTimer) clearTimeout(guardTimer);
-    const delay = Math.max(0, windowEndsAt - guardLeadMs - Date.now());
-    guardTimer = setTimeout(() => {
-      triggerAbort(
-        'WINDOW_EXHAUSTED',
-        budgetExhausted
-          ? 'EXEC_WINDOW_EXHAUSTED: heartbeat renewal budget exhausted (max extends or lifetime cap); child terminated before the window closed'
-          : 'EXEC_WINDOW_EXHAUSTED: execution window about to close without a successful renewal; child terminated'
+    const { env, dropped } = buildChildEnv(childContract, spec.passEnv ?? []);
+    env.FERRYCAT_ISOLATION = worktreeSession ? 'worktree' : 'none';
+    if (worktreeSession) {
+      env.FERRYCAT_HOST_WORKSPACE_ROOT = contract.workspace_root;
+    }
+    emit({ event: 'ENV_SANITIZED', dropped_vars: dropped, passed_explicitly: spec.passEnv?.length ?? 0 });
+
+    let child: ChildProcess;
+    try {
+      child = spawn(target.command, target.args, {
+        ...(worktreeSession ? { cwd: worktreeSession.effectiveWorkspaceRoot } : {}),
+        env,
+        shell: target.shell,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+        windowsHide: true,
+      });
+    } catch (spawnErr) {
+      return failAfterExit(
+        `External exec command failed to start: ${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)}`
       );
-    }, delay);
-  };
-
-  /** Re-read the row; returns true if we still hold the lease (and syncs the window). */
-  const stillOwnsLease = (): boolean => {
-    const snap = engine.getLeaseSnapshot(contract.contract_id);
-    if (!snap || snap.status !== 'CLAIMED') return false;
-    if (snap.claim_token && token && snap.claim_token !== token) return false;
-    if (snap.claimed_at !== null) {
-      const synced = snap.claimed_at + snap.exec_ttl_sec * 1000;
-      if (synced !== windowEndsAt) {
-        windowEndsAt = synced;
-        armGuard();
-      }
     }
-    return true;
-  };
 
-  const tick = () => {
-    if (abort) return;
-    try {
-      if (!stillOwnsLease()) {
-        triggerAbort('LEASE_LOST', 'LEASE_LOST: contract is no longer CLAIMED under this claim_token');
-        return;
-      }
-      if (budgetExhausted) return;
-      // Lazy renewal: only spend one of the MAX_TTL_EXTENSIONS when the next tick would land
-      // inside the guard lead. Renewing on every tick would burn the 5-extension budget in
-      // under two windows (CK-01 acceptance: ttl=30s, tick=10s, 120s run must complete).
-      const headroom = windowEndsAt - guardLeadMs - Date.now();
-      if (headroom > tickMs + renewSlackMs) return;
+    let resolveClosed!: () => void;
+    const closedPromise = new Promise<void>((r) => (resolveClosed = r));
+    const sup: SupervisedChild = {
+      child,
+      pid: child.pid,
+      startedAt: Date.now(),
+      closed: false,
+      closedPromise,
+    };
+    activeChildren.add(sup);
+    emit({ event: 'CHILD_SPAWNED', pid: sup.pid ?? null, started_at: sup.startedAt, tick_ms: tickMs });
 
-      const res = engine.extendTtl({
-        contract_id: contract.contract_id,
-        agent_id: contract.target_agent,
-        claim_token: token,
-      });
-      if (res.ok && res.expires_at) {
-        windowEndsAt = res.expires_at;
-        armGuard();
-        emit({ event: 'HEARTBEAT_RENEWED', extend_count: res.extend_count, expires_at: res.expires_at });
-      } else if (res.status === 'TIMED_OUT') {
-        triggerAbort('LEASE_LOST', `LEASE_LOST: ${res.message}`);
-      } else {
-        // CK-02 reverse binding: ok:false while still CLAIMED (extend cap / lifetime cap).
-        // Stop renewing; the guard (already armed for the current window) will terminate
-        // the tree before the window closes instead of leaving an orphan behind.
-        budgetExhausted = true;
-        if (res.expires_at) windowEndsAt = res.expires_at;
-        armGuard();
-        emit({ event: 'HEARTBEAT_EXHAUSTED', message: res.message });
+    let abort: { kind: AbortKind; reason: string } | null = null;
+    let windowEndsAt = (contract.claimed_at ?? Date.now()) + ttlMs;
+    let budgetExhausted = false;
+    let tickTimer: NodeJS.Timeout | undefined;
+    let guardTimer: NodeJS.Timeout | undefined;
+
+    const exitInfo = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>(
+      (resolve) => {
+        let settled = false;
+        const settle = (v: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => {
+          if (settled) return;
+          settled = true;
+          sup.closed = true;
+          resolveClosed();
+          resolve(v);
+        };
+        child.on('error', (error) => settle({ code: null, signal: null, error }));
+        child.on('close', (code, signal) => settle({ code, signal }));
       }
-    } catch (err) {
-      // CK-03: optimistic-lock conflicts throw; never let a heartbeat kill the worker.
-      const message = err instanceof Error ? err.message : String(err);
-      emit({ event: 'HEARTBEAT_ERROR', error: message });
+    );
+
+    const stopTimers = () => {
+      if (tickTimer) clearInterval(tickTimer);
+      if (guardTimer) clearTimeout(guardTimer);
+      tickTimer = undefined;
+      guardTimer = undefined;
+    };
+
+    const salvageNow = (source: string) => {
+      if (!stdout && !stderr) return;
+      try {
+        const ok = engine.recordSalvage({
+          contract_id: contract.contract_id,
+          agent_id: contract.target_agent,
+          claim_token: token,
+          salvage: {
+            source,
+            captured_at: Date.now(),
+            pid: sup.pid ?? null,
+            started_at: sup.startedAt,
+            stdout_bytes: stdoutBytes,
+            truncated: stdout.length > SALVAGE_TAIL_CHARS,
+            stdout_tail: stdout.slice(-SALVAGE_TAIL_CHARS),
+            stderr_tail: stderr.slice(-16 * 1024),
+          },
+        });
+        salvaged = salvaged || ok;
+      } catch (err) {
+        emit({ event: 'SALVAGE_FAILED', error: err instanceof Error ? err.message : String(err) });
+      }
+    };
+
+    const triggerAbort = (kind: AbortKind, reason: string) => {
+      if (abort) return;
+      abort = { kind, reason };
+      stopTimers();
+      salvageNow(kind);
+      emit({ event: 'CHILD_TERMINATING', kind, reason });
+      void terminateProcessTree(sup, graceMs).then((r) => emit({ event: 'CHILD_TERMINATED', ...r }));
+    };
+
+    const armGuard = () => {
+      if (guardTimer) clearTimeout(guardTimer);
+      const delay = Math.max(0, windowEndsAt - guardLeadMs - Date.now());
+      guardTimer = setTimeout(() => {
+        triggerAbort(
+          'WINDOW_EXHAUSTED',
+          budgetExhausted
+            ? 'EXEC_WINDOW_EXHAUSTED: heartbeat renewal budget exhausted (max extends or lifetime cap); child terminated before the window closed'
+            : 'EXEC_WINDOW_EXHAUSTED: execution window about to close without a successful renewal; child terminated'
+        );
+      }, delay);
+    };
+
+    /** Re-read the row; returns true if we still hold the lease (and syncs the window). */
+    const stillOwnsLease = (): boolean => {
+      const snap = engine.getLeaseSnapshot(contract.contract_id);
+      if (!snap || snap.status !== 'CLAIMED') return false;
+      if (snap.claim_token && token && snap.claim_token !== token) return false;
+      if (snap.claimed_at !== null) {
+        const synced = snap.claimed_at + snap.exec_ttl_sec * 1000;
+        if (synced !== windowEndsAt) {
+          windowEndsAt = synced;
+          armGuard();
+        }
+      }
+      return true;
+    };
+
+    const tick = () => {
+      if (abort) return;
       try {
         if (!stillOwnsLease()) {
-          triggerAbort('LEASE_LOST', `LEASE_LOST: ${message}`);
+          triggerAbort('LEASE_LOST', 'LEASE_LOST: contract is no longer CLAIMED under this claim_token');
+          return;
         }
-      } catch (readErr) {
-        emit({ event: 'HEARTBEAT_ERROR', error: readErr instanceof Error ? readErr.message : String(readErr) });
+        if (budgetExhausted) return;
+        const headroom = windowEndsAt - guardLeadMs - Date.now();
+        if (headroom > tickMs + renewSlackMs) return;
+
+        const res = engine.extendTtl({
+          contract_id: contract.contract_id,
+          agent_id: contract.target_agent,
+          claim_token: token,
+        });
+        if (res.ok && res.expires_at) {
+          windowEndsAt = res.expires_at;
+          armGuard();
+          emit({ event: 'HEARTBEAT_RENEWED', extend_count: res.extend_count, expires_at: res.expires_at });
+        } else if (res.status === 'TIMED_OUT') {
+          triggerAbort('LEASE_LOST', `LEASE_LOST: ${res.message}`);
+        } else {
+          budgetExhausted = true;
+          if (res.expires_at) windowEndsAt = res.expires_at;
+          armGuard();
+          emit({ event: 'HEARTBEAT_EXHAUSTED', message: res.message });
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        emit({ event: 'HEARTBEAT_ERROR', error: message });
+        try {
+          if (!stillOwnsLease()) {
+            triggerAbort('LEASE_LOST', `LEASE_LOST: ${message}`);
+          }
+        } catch (readErr) {
+          emit({ event: 'HEARTBEAT_ERROR', error: readErr instanceof Error ? readErr.message : String(readErr) });
+        }
       }
-    }
-  };
+    };
 
-  child.stdout?.setEncoding('utf8');
-  child.stderr?.setEncoding('utf8');
-  child.stdout?.on('data', (chunk: string) => {
-    stdoutBytes += Buffer.byteLength(chunk, 'utf8');
-    if (stdoutBytes > maxBuffer) {
-      triggerAbort('MAX_BUFFER', `stdout exceeded maxBuffer (${maxBuffer} bytes)`);
-      return;
-    }
-    stdout += chunk;
-  });
-  child.stderr?.on('data', (chunk: string) => {
-    stderr = (stderr + chunk).slice(-64 * 1024);
-  });
-
-  if (child.stdin) {
-    child.stdin.on('error', () => {
-      // Child exited without consuming stdin, ignore EPIPE
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdoutBytes += Buffer.byteLength(chunk, 'utf8');
+      if (stdoutBytes > maxBuffer) {
+        triggerAbort('MAX_BUFFER', `stdout exceeded maxBuffer (${maxBuffer} bytes)`);
+        return;
+      }
+      stdout += chunk;
     });
-    child.stdin.write(JSON.stringify(contract));
-    child.stdin.end();
+    child.stderr?.on('data', (chunk: string) => {
+      stderr = (stderr + chunk).slice(-64 * 1024);
+    });
+
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // Child exited without consuming stdin, ignore EPIPE
+      });
+      child.stdin.write(JSON.stringify(childContract));
+      child.stdin.end();
+    }
+
+    armGuard();
+    tickTimer = setInterval(tick, tickMs);
+
+    const exit = await exitInfo;
+    stopTimers();
+    activeChildren.delete(sup);
+
+    if (exit.error) {
+      return failAfterExit(
+        `External exec command failed with code ${(exit.error as NodeJS.ErrnoException).code ?? 1}: ${exit.error.message}`
+      );
+    }
+
+    const abortState = abort as { kind: AbortKind; reason: string } | null;
+    if (abortState) {
+      await terminateProcessTree(sup, graceMs);
+    }
+    if (abortState?.kind === 'LEASE_LOST') {
+      return { ok: false, status: 'LEASE_LOST', error: abortState.reason, salvaged };
+    }
+    if (abortState) {
+      const res = failAfterExit(`${abortState.reason}${stderr ? ` | stderr: ${stderr.slice(-1000)}` : ''}`);
+      res.status = abortState.kind === 'MAX_BUFFER' ? 'EXEC_FAILED' : 'EXEC_WINDOW_EXHAUSTED';
+      res.salvaged = salvaged;
+      return res;
+    }
+
+    if (exit.code !== 0) {
+      salvageNow('NON_ZERO_EXIT');
+      const exitDesc = exit.signal
+        ? `terminated by signal ${exit.signal}`
+        : `failed with code ${exit.code ?? 1}`;
+      return failAfterExit(`External exec command ${exitDesc}: ${stderr || 'no stderr output'}`);
+    }
+
+    return fulfillFromStdout(salvageNow);
+  } finally {
+    if (worktreeSession) {
+      const cleanRes = cleanupIsolatedWorktree(worktreeSession.repoRoot, worktreeSession.worktreeRoot);
+      worktreeCleaned = cleanRes.cleaned;
+      emit({
+        event: 'WORKTREE_CLEANED',
+        worktree_path: worktreeSession.worktreeRoot,
+        ...cleanRes,
+      });
+    }
   }
-
-  armGuard();
-  tickTimer = setInterval(tick, tickMs);
-
-  const exit = await exitInfo;
-  stopTimers();
-  activeChildren.delete(sup);
-
-  if (exit.error) {
-    return failAfterExit(`External exec command failed with code ${(exit.error as NodeJS.ErrnoException).code ?? 1}: ${exit.error.message}`);
-  }
-
-  const abortState = abort as { kind: AbortKind; reason: string } | null;
-  if (abortState?.kind === 'LEASE_LOST') {
-    return { ok: false, status: 'LEASE_LOST', error: abortState.reason, salvaged };
-  }
-  if (abortState) {
-    const res = failAfterExit(`${abortState.reason}${stderr ? ` | stderr: ${stderr.slice(-1000)}` : ''}`);
-    res.status = abortState.kind === 'MAX_BUFFER' ? 'EXEC_FAILED' : 'EXEC_WINDOW_EXHAUSTED';
-    res.salvaged = salvaged;
-    return res;
-  }
-
-  if (exit.code !== 0) {
-    salvageNow('NON_ZERO_EXIT');
-    const exitDesc = exit.signal
-      ? `terminated by signal ${exit.signal}`
-      : `failed with code ${exit.code ?? 1}`;
-    return failAfterExit(
-      `External exec command ${exitDesc}: ${stderr || 'no stderr output'}`
-    );
-  }
-
-  return fulfillFromStdout();
 
   // -------------------------------------------------------------------------
 
@@ -616,20 +672,60 @@ export async function executeTaskAndFulfill(
     } catch (failErr) {
       contractStatus = `UNCHANGED (${failErr instanceof Error ? failErr.message : String(failErr)})`;
     }
-    return { ok: false, status: 'EXEC_FAILED', error: reason, contract_status: contractStatus, salvaged };
+    return {
+      ok: false,
+      status: 'EXEC_FAILED',
+      error: reason,
+      contract_status: contractStatus,
+      salvaged,
+      ...(worktreeCleaned !== undefined ? { worktree_cleaned: worktreeCleaned } : {}),
+    };
   }
 
-  function fulfillFromStdout(): ExecutionResult {
+  function fulfillFromStdout(salvageFn: (source: string) => void): ExecutionResult {
     // REQ-ENG-04: only explicit delivery shapes are accepted; arbitrary JSON logs are never
     // guessed into structured_output (see src/delivery.ts).
     const delivery = parseExecDelivery(stdout, spec.delivery ?? 'auto');
     if (!delivery.ok) {
-      salvageNow(delivery.code);
+      salvageFn(delivery.code);
       emit({ event: 'DELIVERY_REJECTED', code: delivery.code, message: delivery.message });
       const res = failAfterExit(`${delivery.code}: ${delivery.message}`);
       return { ...res, status: 'DELIVERY_REJECTED', salvaged };
     }
     emit({ event: 'DELIVERY_PARSED', source: delivery.source, warnings: delivery.warnings });
+
+    let effectiveProposedPatch = delivery.proposed_patch;
+    let effectiveArtifacts = delivery.artifacts_pointers;
+    let syncedPaths: string[] | undefined;
+
+    if (worktreeSession) {
+      try {
+        const harvested = harvestWorktreeChanges(worktreeSession, contract, {
+          proposed_patch: delivery.proposed_patch,
+          artifacts_pointers: delivery.artifacts_pointers,
+        });
+        if (harvested.proposedPatch !== undefined) {
+          effectiveProposedPatch = harvested.proposedPatch;
+        }
+        if (harvested.addedArtifacts && harvested.addedArtifacts.length > 0) {
+          effectiveArtifacts = [...(delivery.artifacts_pointers ?? []), ...harvested.addedArtifacts];
+        }
+        syncedPaths = harvested.syncedPaths;
+        emit({
+          event: 'WORKTREE_HARVESTED',
+          synced_paths: syncedPaths ?? [],
+          harvested_patch_bytes: effectiveProposedPatch
+            ? Buffer.byteLength(effectiveProposedPatch, 'utf8')
+            : 0,
+        });
+      } catch (harvestErr) {
+        salvageFn('WORKTREE_HARVEST_ERROR');
+        const harvestMsg = harvestErr instanceof Error ? harvestErr.message : String(harvestErr);
+        emit({ event: 'WORKTREE_HARVEST_ERROR', error: harvestMsg });
+        const res = failAfterExit(`WORKTREE_HARVEST_ERROR: ${harvestMsg}`);
+        return { ...res, status: 'FULFILL_ERROR', error: harvestMsg, salvaged };
+      }
+    }
 
     const structuredOutput = delivery.structured_output;
     const boundedSummary = (delivery.result_summary || `Completed via automated worker exec: ${label}`).slice(0, 20000);
@@ -641,20 +737,13 @@ export async function executeTaskAndFulfill(
         claim_token: token,
         result_summary: boundedSummary,
         structured_output: structuredOutput,
-        ...(delivery.artifacts_pointers ? { artifacts_pointers: delivery.artifacts_pointers } : {}),
-        ...(delivery.proposed_patch ? { proposed_patch: delivery.proposed_patch } : {}),
+        ...(effectiveArtifacts ? { artifacts_pointers: effectiveArtifacts } : {}),
+        ...(effectiveProposedPatch ? { proposed_patch: effectiveProposedPatch } : {}),
       });
 
       let fulfillRes = engine.fulfillContract(validatedFulfillInput);
 
       if (fulfillRes.status === 'RETRY_NEEDED') {
-        // RETRY_NEEDED has two distinct causes with incompatible retry semantics:
-        //   (a) schema validation failure -> retry_count increments, so retrying the
-        //       same payload until the breaker trips is the intended behavior.
-        //   (b) TOCTOU dirty pointers     -> retry_count does NOT move. The on-disk
-        //       baseline cannot heal between two consecutive calls, so retrying only
-        //       burns the single ADR-0004 strike and forces a terminal POINTER_STALE
-        //       with nobody in the loop to restore the files. Never auto-retry it.
         const isToctouRejection =
           fulfillRes.remediation?.action === 'RESTORE_POINTERS_AND_VERIFY' ||
           ((fulfillRes.toctou_strike ?? 0) > 0 && (fulfillRes.retry_count ?? 0) === 0);
@@ -682,6 +771,7 @@ export async function executeTaskAndFulfill(
         fulfill_result: fulfillRes,
         delivery_source: delivery.source,
         ...(delivery.warnings.length > 0 ? { delivery_warnings: delivery.warnings } : {}),
+        ...(syncedPaths !== undefined ? { synced_paths: syncedPaths } : {}),
       };
     } catch (fulfillErr) {
       const fulfillError = fulfillErr instanceof Error ? fulfillErr.message : String(fulfillErr);
